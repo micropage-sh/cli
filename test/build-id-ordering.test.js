@@ -120,7 +120,7 @@ describe('build push parses with the target build id', () => {
     global.fetch = async (url, options) => {
       if (String(url).endsWith('/parse')) {
         parseBodies.push(JSON.parse(options.body));
-        if (parseStatus !== 200) return new Response('boom', { status: parseStatus });
+        if (parseStatus !== 200) return jsonResponse(parseStatus, { error: 'boom' });
         return jsonResponse(200, parseResponse);
       }
       throw new Error(`unexpected fetch ${url}`);
@@ -243,7 +243,7 @@ describe('build push parses with the target build id', () => {
 
     assert.equal(await run(() => buildsCmd.push()), 1);
     assert.equal(invocations.length, 1);
-    assert.ok(out.some((l) => l.startsWith('Parse failed: Parser error: boom')));
+    assert.ok(out.some((l) => l === 'Parse failed: boom'));
     assert.ok(out.some((l) => /Could not remove the empty draft build .*publisher unavailable/.test(l)));
   });
 
@@ -381,7 +381,7 @@ describe('pushWithToken creates the build before parsing', () => {
         return jsonResponse(201, insertBody);
       }
       if (u.endsWith('/parse')) {
-        if (parseStatus !== 200) return new Response('bad markup', { status: parseStatus });
+        if (parseStatus !== 200) return jsonResponse(parseStatus, { error: 'bad markup' });
         return jsonResponse(200, parseResponse);
       }
       if (u.includes('/rest/v1/builds?id=eq.900') && options.method === 'PATCH') {
@@ -419,7 +419,7 @@ describe('pushWithToken creates the build before parsing', () => {
     parseStatus = 422;
     await assert.rejects(
       supabase.pushWithToken('jwt', 3, 'raw', 'https://compiler.test'),
-      /Parser error: bad markup/,
+      { message: 'bad markup', status: 422 },
     );
     const del = calls.find((c) => c.url.endsWith('/functions/v1/delete-build'));
     assert.deepEqual(del.body, { build_id: 900 });
@@ -441,7 +441,7 @@ describe('pushWithToken creates the build before parsing', () => {
     deleteStatus = 500;
     await assert.rejects(
       supabase.pushWithToken('jwt', 3, 'raw', 'https://compiler.test'),
-      /Parser error: bad markup/,
+      { message: 'bad markup', status: 422 },
     );
     assert.ok(logged.some((l) => /Could not remove the empty draft build \(id 900\).*publisher unavailable/.test(l)));
   });

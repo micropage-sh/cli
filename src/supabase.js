@@ -14,6 +14,7 @@
 const { getSession, setSession, clearSession } = require('./auth');
 const { SUPABASE_URL, SUPABASE_ANON_KEY } = require('./config');
 const { formatPlanRequiredMessage } = require('./plan');
+const { parserError } = require('./parser-error');
 
 // ---------------------------------------------------------------------------
 // JWT helpers
@@ -762,10 +763,7 @@ async function pushWithToken(accessToken, projectId, rawContent, buildCompilerUr
         diagnostics: true,
       }),
     });
-    if (!parseRes.ok) {
-      const t = await parseRes.text();
-      throw new Error(`Parser error: ${t}`);
-    }
+    if (!parseRes.ok) throw await parserError(parseRes);
     const { splitParseResponse, strictFailures, StrictDiagnosticsError } = require('./diagnostics');
     const { json: jsonContent, diagnostics } = splitParseResponse(await parseRes.json());
     if (options.onDiagnostics) options.onDiagnostics(diagnostics);

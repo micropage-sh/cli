@@ -151,6 +151,8 @@ describe('checkContent', () => {
     [403, { error: 'Forbidden' }, 'CHECK_FORBIDDEN', /another account/],
     [413, { error: 'The page source is too large.' }, 'CHECK_REJECTED', /^The page source is too large\.$/],
     [422, { error: 'Too many table rows.' }, 'CHECK_REJECTED', /^Too many table rows\.$/],
+    [413, '<html><center><h1>413 Request Entity Too Large</h1></center></html>', 'CHECK_REJECTED', /^Parser error \(HTTP 413\)$/],
+    [503, { error: 'The database is unavailable. Try again in a moment.' }, 'CHECK_SERVER', /^The database is unavailable\. Try again in a moment\.$/],
     [502, 'bad gateway', 'CHECK_SERVER', /HTTP 502/],
     [200, { site: {} }, 'CHECK_BAD_RESPONSE', /unexpected response/],
   ];
@@ -164,6 +166,15 @@ describe('checkContent', () => {
       });
     });
   }
+
+  test('HTTP 429 -> CHECK_REJECTED with the Retry-After wait', async () => {
+    stubFetch(() => new Response(JSON.stringify({ error: 'Too many requests.' }), { status: 429, headers: { 'Retry-After': '30' } }));
+    await assert.rejects(checkContent({ text: 'a', projectId: 7, getToken: async () => 't', refresh: async () => null }), (e) => {
+      assert.equal(e.code, 'CHECK_REJECTED');
+      assert.equal(e.message, 'Too many requests. Try again in 30 seconds.');
+      return true;
+    });
+  });
 
   test('network failure -> CHECK_NETWORK', async () => {
     globalThis.fetch = async () => { throw new TypeError('fetch failed'); };

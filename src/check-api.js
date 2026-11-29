@@ -1,6 +1,7 @@
 'use strict';
 
 const { BUILD_COMPILER_URL } = require('./config');
+const { parserErrorDetail, parserErrorMessage } = require('./parser-error');
 
 const TIMEOUT_MS = 60000;
 
@@ -13,18 +14,8 @@ class CheckError extends Error {
   }
 }
 
-function serverMessage(text) {
-  try {
-    const data = JSON.parse(text);
-    if (data && typeof data.error === 'string' && data.error) return data.error;
-  } catch {
-    // not JSON
-  }
-  return '';
-}
-
-function errorFor(status, text) {
-  const msg = serverMessage(text);
+function errorFor(status, text, retryAfter) {
+  const msg = parserErrorDetail(status, text, retryAfter);
   if (status === 404) {
     return new CheckError('CHECK_UNSUPPORTED', "This build compiler doesn't support check yet.", status);
   }
@@ -35,9 +26,9 @@ function errorFor(status, text) {
     return new CheckError('CHECK_FORBIDDEN', 'This project belongs to another account, or you are logged in as someone else.', status);
   }
   if (status >= 500) {
-    return new CheckError('CHECK_SERVER', `The build compiler failed (HTTP ${status}). Try again shortly.`, status);
+    return new CheckError('CHECK_SERVER', msg || `The build compiler failed (HTTP ${status}). Try again shortly.`, status);
   }
-  return new CheckError('CHECK_REJECTED', msg || `The build compiler refused the check (HTTP ${status}).`, status);
+  return new CheckError('CHECK_REJECTED', parserErrorMessage(status, text, retryAfter), status);
 }
 
 /**
@@ -85,7 +76,7 @@ async function checkContent({ text, projectId, localFiles, getToken, refresh } =
   }
 
   const raw = await res.text().catch(() => '');
-  if (!res.ok) throw errorFor(res.status, raw);
+  if (!res.ok) throw errorFor(res.status, raw, res.headers?.get?.('retry-after'));
 
   let data;
   try {

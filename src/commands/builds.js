@@ -17,6 +17,7 @@ const { getProjectConfig, setProjectConfig } = require('../auth');
 const { readPageFilesWithMap, readLlmsTxtFromDir } = require('../parser');
 const { splitParseResponse, reportDiagnostics, strictFailureMessage } = require('../diagnostics');
 const { BUILD_COMPILER_URL, projectUrl } = require('../config');
+const { parserError } = require('../parser-error');
 const { formatTable, formatDate } = require('../utils');
 
 // ---------------------------------------------------------------------------
@@ -60,10 +61,7 @@ async function parseContent(rawContent, projectId, buildId) {
       diagnostics: true,
     }),
   });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Parser error: ${text}`);
-  }
+  if (!res.ok) throw await parserError(res);
   return splitParseResponse(await res.json());
 }
 
