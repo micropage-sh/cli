@@ -75,6 +75,10 @@ const checkUnavailable = () => serverError(503, {
   code: 'check_unavailable',
 });
 
+const BUILD_CHANGED = 'The page changed while it was being checked. Nothing was published. Publish again.';
+const buildChanged = () => serverError(409, { error: BUILD_CHANGED, code: 'build_changed' });
+const checkFailed = () => serverError(422, { error: 'The page text is too long to check.', code: 'page_check_failed' });
+
 const map = { text: '', files: [{ name: 'site.page', startLine: 1, lineCount: 10, leadingLines: 0 }] };
 
 describe('errorFailures', () => {
@@ -152,8 +156,22 @@ describe('publishRefusalLines', () => {
     ]);
   });
 
+  test('build_changed prints the server sentence, or a default without one', () => {
+    assert.deepEqual(publishRefusalLines(buildChanged()), [BUILD_CHANGED]);
+    assert.deepEqual(publishRefusalLines(serverError(409, { code: 'build_changed' })), [BUILD_CHANGED]);
+  });
+
+  test('page_check_failed prints the compiler message as the reason', () => {
+    assert.deepEqual(publishRefusalLines(checkFailed()), ['Not published: The page text is too long to check.']);
+    assert.deepEqual(
+      publishRefusalLines(serverError(422, { code: 'page_check_failed' })),
+      ['Not published: the page could not be checked for errors.'],
+    );
+  });
+
   test('other failures are not claimed', () => {
-    assert.equal(publishRefusalLines(serverError(422, { error: 'Text too long', code: 'page_check_failed' })), null);
+    assert.equal(publishRefusalLines(serverError(409, { error: 'Already publishing' })), null);
+    assert.equal(publishRefusalLines(serverError(422, { error: 'Bad request' })), null);
     assert.equal(publishRefusalLines(serverError(502, { error: 'Publisher unreachable' })), null);
     assert.equal(publishRefusalLines(serverError(500, { error: 'x', code: 'page_errors' })), null);
     assert.equal(publishRefusalLines(new Error('network')), null);
@@ -339,6 +357,30 @@ describe('builds publish and redeploy with page errors', () => {
     assert.ok(!out.some((l) => l.startsWith('Publish failed:')));
   });
 
+  test('publish: build_changed prints the server sentence and exits 1', async () => {
+    writeConfig({ projectId: 3 });
+    publishError = buildChanged();
+
+    assert.equal(await run(() => buildsCmd.publish()), 1);
+    assert.equal(out[out.length - 1], BUILD_CHANGED);
+    assert.ok(!out.some((l) => l.startsWith('Publish failed:')));
+  });
+
+  test('publish without a push: a server page_errors refusal lists merged lines', async () => {
+    builds.push({ id: 7, number: 2, status: 'draft' });
+    writeConfig({ projectId: 3, buildId: 7 });
+    publishError = pageErrors([dropped]);
+
+    assert.equal(await run(() => buildsCmd.publish({ noPush: true })), 1);
+    assert.deepEqual(publishCalls().map((c) => c.body), [{ buildId: 7, projectId: 3 }]);
+    assert.ok(!out.includes('Pushing local content…'));
+    const tail = out.slice(-3);
+    assert.equal(tail[0], '<merged>:4:3: error: Unknown block "heroo" [dropped-block]');
+    assert.equal(tail[1], 'Not published: 1 error in the page.');
+    assert.match(tail[2], /Run `micropage check`/);
+    assert.ok(!out.some((l) => /draft is saved/i.test(l)));
+  });
+
   test('publish: other failures keep the "Publish failed:" line', async () => {
     writeConfig({ projectId: 3 });
     publishError = serverError(502, { error: 'Publisher unreachable' });
@@ -371,7 +413,12 @@ describe('builds publish and redeploy with page errors', () => {
     assert.equal(out[out.length - 1], 'Could not check the page for errors right now. Nothing was published. Try again.');
   });
 
-  for (const [name, makeError] of [['page_errors', () => pageErrors([dropped])], ['check_unavailable', checkUnavailable]]) {
+  for (const [name, makeError] of [
+    ['page_errors', () => pageErrors([dropped])],
+    ['check_unavailable', checkUnavailable],
+    ['page_check_failed', checkFailed],
+    ['build_changed', buildChanged],
+  ]) {
     test(`redeploy: a ${name} refusal restores the previous active build and local buildId, silently`, async () => {
       builds.push({ id: 5, number: 1, status: 'deployed' }, { id: 7, number: 2, status: 'deployed' });
       writeConfig({ projectId: 3, buildId: 5 });
@@ -538,6 +585,14 @@ describe('projects deploy with page errors', () => {
     const tail = out.slice(-3);
     assert.equal(tail[0], '<merged>:4:3: error: Unknown block "heroo" [dropped-block]');
     assert.match(tail[2], /Run `micropage check`/);
+    assert.ok(!out.some((l) => l.startsWith('Deploy failed:')));
+  });
+
+  test('build_changed prints the server sentence and exits 1', async () => {
+    publishError = buildChanged();
+
+    assert.equal(await run(() => projects.deploy('uuid', 'tok', {})), 1);
+    assert.equal(out[out.length - 1], BUILD_CHANGED);
     assert.ok(!out.some((l) => l.startsWith('Deploy failed:')));
   });
 

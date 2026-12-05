@@ -120,13 +120,15 @@ function publishBlockedMessage(errors, saved = 'Draft saved') {
 
 const CHECK_UNAVAILABLE = 'Could not check the page for errors right now. Nothing was published. Try again.';
 
+const BUILD_CHANGED = 'The page changed while it was being checked. Nothing was published. Publish again.';
+
 function serverSentence(data) {
   return data && typeof data.error === 'string' && data.error.trim() ? clean(data.error.trim()) : '';
 }
 
 /**
- * Lines to print for a publish-build refusal about page errors, or null when
- * `err` is some other failure. The server reports lines in the build's merged
+ * Lines to print when publish-build refuses a build at its page check, before
+ * anything is published, or null when `err` is some other failure. The server reports lines in the build's merged
  * page text; `map` is given only when that text is the local files just
  * pushed, so the lines can be shown per file.
  */
@@ -136,6 +138,12 @@ function publishRefusalLines(err, { map = null } = {}) {
 
   if (err.status === 503 && data.code === 'check_unavailable') {
     return [serverSentence(data) || CHECK_UNAVAILABLE];
+  }
+  if (err.status === 409 && data.code === 'build_changed') {
+    return [serverSentence(data) || BUILD_CHANGED];
+  }
+  if (err.status === 422 && data.code === 'page_check_failed') {
+    return [`Not published: ${serverSentence(data) || 'the page could not be checked for errors.'}`];
   }
   if (err.status !== 422 || data.code !== 'page_errors') return null;
 
@@ -164,7 +172,7 @@ function publishRefusalLines(err, { map = null } = {}) {
   return lines;
 }
 
-/** Print a page-error refusal from publish-build. Returns false when `err` is not one. */
+/** Print a page-check refusal from publish-build. Returns false when `err` is not one. */
 function reportPublishRefusal(err, { map = null, log = (...a) => console.error(...a) } = {}) {
   const lines = publishRefusalLines(err, { map });
   if (!lines) return false;
