@@ -400,6 +400,17 @@ async function redeploy(versionArg, options = {}) {
     process.exit(1);
   }
 
+  // Remembered so a refused publish can put the active build back.
+  let previousActiveBuildId;
+  try {
+    const proj = await db.from('projects').select('active_build_id').eq('id', config.projectId).single();
+    previousActiveBuildId = proj?.active_build_id ?? null;
+  } catch (err) {
+    handleAuthError(err);
+    console.error('Failed to read the project:', err.message);
+    process.exit(1);
+  }
+
   console.log(`Republishing v${sourceBuild.number} (setting active build)…`);
 
   try {
@@ -420,7 +431,21 @@ async function redeploy(versionArg, options = {}) {
     console.log(`Publish triggered for v${sourceBuild.number}.`);
   } catch (err) {
     handleAuthError(err);
-    if (reportPublishRefusal(err)) process.exit(1);
+    if (reportPublishRefusal(err)) {
+      // Nothing was published, so the refused build must not stay active.
+      setProjectConfig(cwd, config);
+      if (String(previousActiveBuildId) !== String(sourceBuild.id)) {
+        try {
+          await setActiveBuildId(config.projectId, previousActiveBuildId);
+        } catch (restoreErr) {
+          console.error(
+            `Could not restore the previous active build (id ${previousActiveBuildId ?? 'none'}): ${restoreErr.message}. `
+            + `Build v${sourceBuild.number} is still the active build, though it was not published.`,
+          );
+        }
+      }
+      process.exit(1);
+    }
     console.error('Publish failed:', err.message);
     process.exit(1);
   }

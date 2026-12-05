@@ -177,6 +177,8 @@ describe('builds publish and redeploy with page errors', () => {
   let invocations;
   let parseResponse;
   let publishError;
+  let project;
+  let failRestore;
   let buildsCmd;
   const originalCwd = process.cwd();
   const saved = {};
@@ -192,6 +194,8 @@ describe('builds publish and redeploy with page errors', () => {
     invocations = [];
     parseResponse = { pages: [] };
     publishError = null;
+    project = { custom_domain: null, active_build_id: 5 };
+    failRestore = false;
     out = [];
     let nextId = 500;
 
@@ -211,7 +215,9 @@ describe('builds publish and redeploy with page errors', () => {
         select() { return q; },
         eq(col, val) { filters[col] = val; return q; },
         async single() {
+          if (table === 'projects') return { ...project };
           if (table !== 'builds') return null;
+          if (filters.number !== undefined) return builds.find((b) => b.number === filters.number) || null;
           return builds.find((b) => String(b.id) === String(filters.id)) || null;
         },
         async insert(data) {
@@ -221,6 +227,11 @@ describe('builds publish and redeploy with page errors', () => {
         },
         async update(data) {
           ops.push({ table, data, filters: { ...filters } });
+          if (table === 'projects') {
+            if (failRestore && data.active_build_id === 5) throw new Error('row locked');
+            Object.assign(project, data);
+            return [project];
+          }
           if (table !== 'builds') return [];
           const row = builds.find((b) => String(b.id) === String(filters.id));
           if (!row) return [];
@@ -349,6 +360,8 @@ describe('builds publish and redeploy with page errors', () => {
     assert.ok(!out.some((l) => l.startsWith('Publish failed:')));
   });
 
+  const readConfig = () => JSON.parse(fs.readFileSync(path.join(dir, '.micropage', 'project.json'), 'utf8'));
+
   test('redeploy: check_unavailable prints the server sentence and exits 1', async () => {
     builds.push({ id: 7, number: 2, status: 'deployed' });
     writeConfig({ projectId: 3, buildId: 7 });
@@ -356,6 +369,65 @@ describe('builds publish and redeploy with page errors', () => {
 
     assert.equal(await run(() => buildsCmd.redeploy()), 1);
     assert.equal(out[out.length - 1], 'Could not check the page for errors right now. Nothing was published. Try again.');
+  });
+
+  for (const [name, makeError] of [['page_errors', () => pageErrors([dropped])], ['check_unavailable', checkUnavailable]]) {
+    test(`redeploy: a ${name} refusal restores the previous active build and local buildId, silently`, async () => {
+      builds.push({ id: 5, number: 1, status: 'deployed' }, { id: 7, number: 2, status: 'deployed' });
+      writeConfig({ projectId: 3, buildId: 5 });
+      publishError = makeError();
+
+      assert.equal(await run(() => buildsCmd.redeploy('v2')), 1);
+      const activeWrites = ops.filter((o) => o.table === 'projects').map((o) => o.data.active_build_id);
+      assert.deepEqual(activeWrites, [7, 5]);
+      assert.equal(project.active_build_id, 5);
+      assert.equal(readConfig().buildId, 5, 'local buildId is back to what it was before the command');
+      assert.ok(!out.some((l) => /restore/i.test(l)));
+    });
+  }
+
+  test('redeploy: a failed restore is reported', async () => {
+    builds.push({ id: 7, number: 2, status: 'deployed' });
+    writeConfig({ projectId: 3, buildId: 7 });
+    publishError = pageErrors([dropped]);
+    failRestore = true;
+
+    assert.equal(await run(() => buildsCmd.redeploy()), 1);
+    assert.equal(project.active_build_id, 7);
+    assert.equal(
+      out[out.length - 1],
+      'Could not restore the previous active build (id 5): row locked. '
+        + 'Build v2 is still the active build, though it was not published.',
+    );
+  });
+
+  test('redeploy: a project with no previous active build is reset to none', async () => {
+    builds.push({ id: 7, number: 2, status: 'deployed' });
+    writeConfig({ projectId: 3, buildId: 7 });
+    project.active_build_id = null;
+    publishError = pageErrors([dropped]);
+
+    assert.equal(await run(() => buildsCmd.redeploy()), 1);
+    assert.equal(project.active_build_id, null);
+  });
+
+  test('redeploy: other failures leave the chosen build active, as before', async () => {
+    builds.push({ id: 7, number: 2, status: 'deployed' });
+    writeConfig({ projectId: 3, buildId: 7 });
+    publishError = serverError(502, { error: 'Publisher unreachable' });
+
+    assert.equal(await run(() => buildsCmd.redeploy()), 1);
+    assert.equal(project.active_build_id, 7);
+    assert.equal(out[out.length - 1], 'Publish failed: Publisher unreachable');
+  });
+
+  test('redeploy: success sets the active build and publishes', async () => {
+    builds.push({ id: 7, number: 2, status: 'deployed' });
+    writeConfig({ projectId: 3, buildId: 7 });
+
+    assert.equal(await run(() => buildsCmd.redeploy()), 0);
+    assert.equal(project.active_build_id, 7);
+    assert.equal(publishCalls().length, 1);
   });
 });
 

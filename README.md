@@ -126,7 +126,7 @@ See [`micropage posts`](#posts) below for the full command set.
 | `micropage projects fetch <uuid\|domain>` | Fetch an existing project and init local folder (includes storage → `./assets` sync) |
 | `micropage projects pull` | Pull latest build raw content → `landing.page`, then sync `./assets` with project storage (1:1) |
 | `micropage projects delete [-y]` | Delete project (remote + local `.micropage/`) |
-| `micropage projects deploy <uuid> <token> [-w]` | CI: read `.page` files, create build, and publish with a deploy token (Pro+). No login. |
+| `micropage projects deploy <uuid> <token> [-w]` | CI: read `.page` files, create build, and publish with a deploy token (Pro+). No login. If the page has errors, the build is saved as a draft, nothing is published and the command exits 1. |
 
 When you create a new project, the CLI also scaffolds:
 
@@ -141,10 +141,17 @@ When you create a new project, the CLI also scaffolds:
 | `micropage check [dir] [--strict] [--json] [--diff]` | Report problems in the local `.page` files without saving a build, uploading assets or changing anything |
 | `micropage fix [dir] [-y]` | Check, then apply suggested fixes to the local `.page` files, asking about each one |
 | `micropage push` | Merge local `.page` files and save as a draft build |
-| `micropage publish` | Push then deploy the site live |
+| `micropage publish` | Push then deploy the site live. If the page has errors, the draft is saved but not published |
 | `micropage builds list [--json]` | List builds for the current project |
-| `micropage builds redeploy [version]` | Re-publish an older build as a new deploy |
+| `micropage builds redeploy [version]` | Re-publish an older build as a new deploy. Refused if that build's page has errors |
 | `micropage builds download [version] [-o file]` | Download a deployed build archive as a `.zip` file |
+
+**Errors block publishing:**
+
+- A page with errors cannot be published. `publish` and `projects deploy` still save the draft build, print each error as `file:line:col: error: ...`, say the draft was saved but not published, and exit 1. Fix the errors and run the command again.
+- Warnings and hints never block publishing (unless you pass `--strict`). `push` always saves the draft, errors or not.
+- This applies to every build, so `builds redeploy` cannot roll back to a build whose page has errors; the active build is left as it was. `projects deploy --build <id>` is refused the same way.
+- If the page cannot be checked for errors at that moment, nothing is published and the command exits 1. Run it again.
 
 **Checking and fixing pages:**
 
