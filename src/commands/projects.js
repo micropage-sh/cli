@@ -527,6 +527,10 @@ async function deploy(projectUuid, deployToken, options = {}) {
     projectUuid = config.projectUuid;
   }
 
+  // Set once local files have been pushed: only then do the server's line
+  // numbers match the local files.
+  let pushedLineMap = null;
+
   try {
     const exchanged = await exchangeDeployTokenForAccessToken(
       deployToken,
@@ -545,7 +549,7 @@ async function deploy(projectUuid, deployToken, options = {}) {
       // No --build supplied: read .page files from CWD and create a new build.
       const cwd = process.cwd();
       const { readPageFilesWithMap } = require('../parser');
-      const { reportDiagnostics } = require('../diagnostics');
+      const { reportDiagnostics, errorFailures, publishBlockedMessage } = require('../diagnostics');
 
       let rawContent;
       let lineMap;
@@ -578,10 +582,14 @@ async function deploy(projectUuid, deployToken, options = {}) {
 
       console.log('Parsing content and creating build…');
       let build;
+      let pageErrors = [];
       try {
         build = await pushWithToken(accessToken, internalProjectId, rawContent, undefined, {
           strict: !!options.strict,
-          onDiagnostics: (diagnostics) => reportDiagnostics(diagnostics, lineMap, { strict: !!options.strict }),
+          onDiagnostics: (diagnostics) => {
+            pageErrors = errorFailures(diagnostics);
+            reportDiagnostics(diagnostics, lineMap, { strict: !!options.strict });
+          },
         });
       } catch (err) {
         if (err.code === 'STRICT_DIAGNOSTICS') {
@@ -594,6 +602,14 @@ async function deploy(projectUuid, deployToken, options = {}) {
 
       buildId = build.id;
       console.log(`Build v${build.number} created (id: ${buildId}).`);
+
+      // The server refuses a build whose page has errors; stop here so the
+      // errors are reported against the local files.
+      if (pageErrors.length > 0) {
+        console.error(publishBlockedMessage(pageErrors, `Build v${build.number} saved as a draft`));
+        process.exit(1);
+      }
+      pushedLineMap = lineMap;
     }
 
     console.log('Publishing…');
@@ -621,6 +637,8 @@ async function deploy(projectUuid, deployToken, options = {}) {
     }
   } catch (err) {
     handleAuthError(err);
+    const { reportPublishRefusal } = require('../diagnostics');
+    if (reportPublishRefusal(err, { map: pushedLineMap })) process.exit(1);
     console.error('Deploy failed:', err.message);
     process.exit(1);
   }

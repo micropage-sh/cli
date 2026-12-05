@@ -102,6 +102,76 @@ function strictFailureMessage(failures) {
   return `Build not saved: --strict found ${parts.join(' and ')}.`;
 }
 
+/** Diagnostics that block publishing: errors only; warnings and hints never do. */
+function errorFailures(diagnostics) {
+  if (!Array.isArray(diagnostics)) return [];
+  return diagnostics.filter((d) => d && normalizeSeverity(d.severity) === 'error');
+}
+
+/**
+ * The line printed when a draft was saved but its errors stop the publish.
+ * `saved` names what was kept, e.g. "Draft saved" or "Build v12 saved as a draft".
+ */
+function publishBlockedMessage(errors, saved = 'Draft saved') {
+  const n = errors.length;
+  return `${saved}, but not published: ${plural(n, 'error')} in the page. `
+    + `Fix ${n === 1 ? 'it' : 'them'}, then publish again.`;
+}
+
+const CHECK_UNAVAILABLE = 'Could not check the page for errors right now. Nothing was published. Try again.';
+
+function serverSentence(data) {
+  return data && typeof data.error === 'string' && data.error.trim() ? clean(data.error.trim()) : '';
+}
+
+/**
+ * Lines to print for a publish-build refusal about page errors, or null when
+ * `err` is some other failure. The server reports lines in the build's merged
+ * page text; `map` is given only when that text is the local files just
+ * pushed, so the lines can be shown per file.
+ */
+function publishRefusalLines(err, { map = null } = {}) {
+  const data = err && err.data;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+
+  if (err.status === 503 && data.code === 'check_unavailable') {
+    return [serverSentence(data) || CHECK_UNAVAILABLE];
+  }
+  if (err.status !== 422 || data.code !== 'page_errors') return null;
+
+  const list = (Array.isArray(data.diagnostics) ? data.diagnostics : [])
+    .filter((d) => d && typeof d === 'object' && !Array.isArray(d))
+    .slice(0, MAX_DIAGNOSTICS);
+  const lines = [];
+  try {
+    for (const d of list) {
+      lines.push(formatDiagnostic({ ...d, severity: 'error', message: String(d.message ?? '').slice(0, 300) }, map));
+    }
+  } catch {
+    lines.length = 0;
+  }
+  if (lines.length === 0) {
+    return [serverSentence(data) || 'Not published: the page has errors. Run `micropage check` to list them.'];
+  }
+
+  const count = Number.isInteger(data.error_count) && data.error_count >= list.length ? data.error_count : list.length;
+  if (count > list.length) lines.push(`and ${count - list.length} more`);
+  lines.push(`Not published: ${plural(count, 'error')} in the page.`);
+  lines.push(map
+    ? `The draft is saved. Fix ${count === 1 ? 'it' : 'them'}, then publish again.`
+    : '<merged> line numbers count from the top of that build\'s page text, with every .page file joined. '
+      + 'Run `micropage check` to see the errors in your local files by file and line.');
+  return lines;
+}
+
+/** Print a page-error refusal from publish-build. Returns false when `err` is not one. */
+function reportPublishRefusal(err, { map = null, log = (...a) => console.error(...a) } = {}) {
+  const lines = publishRefusalLines(err, { map });
+  if (!lines) return false;
+  for (const line of lines) log(line);
+  return true;
+}
+
 /**
  * Print diagnostics to stderr, mapped to source files. Returns the diagnostics
  * that fail --strict (always [] when not strict or when the parser sent none).
@@ -225,6 +295,10 @@ module.exports = {
   summarize,
   strictFailures,
   strictFailureMessage,
+  errorFailures,
+  publishBlockedMessage,
+  publishRefusalLines,
+  reportPublishRefusal,
   reportDiagnostics,
   reportPostDiagnostics,
   mapDiagnostics,

@@ -15,7 +15,14 @@ const {
 } = require('../supabase');
 const { getProjectConfig, setProjectConfig } = require('../auth');
 const { readPageFilesWithMap, readLlmsTxtFromDir } = require('../parser');
-const { splitParseResponse, reportDiagnostics, strictFailureMessage } = require('../diagnostics');
+const {
+  splitParseResponse,
+  reportDiagnostics,
+  strictFailureMessage,
+  errorFailures,
+  publishBlockedMessage,
+  reportPublishRefusal,
+} = require('../diagnostics');
 const { BUILD_COMPILER_URL, projectUrl } = require('../config');
 const { parserError } = require('../parser-error');
 const { formatTable, formatDate } = require('../utils');
@@ -261,6 +268,8 @@ async function push(options = {}) {
     console.error('Failed to set active build:', err.message);
     process.exit(1);
   }
+
+  return { build, diagnostics, lineMap };
 }
 
 // ---------------------------------------------------------------------------
@@ -272,9 +281,19 @@ async function publish(options = {}) {
   const config = requireProjectConfig(cwd);
 
   // Always push first to upload latest local content
+  let pushed = null;
   if (!options.noPush) {
     console.log('Pushing local content…');
-    await push({ ...options, skipPublish: true });
+    pushed = await push({ ...options, skipPublish: true });
+  }
+
+  // The server refuses a build whose page has errors; stop here so the errors
+  // are reported against the local files rather than the merged page text.
+  const errors = errorFailures(pushed?.diagnostics);
+  if (errors.length > 0) {
+    const number = pushed.build?.number;
+    console.error(publishBlockedMessage(errors, number != null ? `Draft saved as build v${number}` : 'Draft saved'));
+    process.exit(1);
   }
 
   // Re-read config after push (buildId may have changed)
@@ -333,6 +352,7 @@ async function publish(options = {}) {
     }
   } catch (err) {
     handleAuthError(err);
+    if (reportPublishRefusal(err, { map: pushed?.lineMap })) process.exit(1);
     console.error('Publish failed:', err.message);
     process.exit(1);
   }
@@ -400,6 +420,7 @@ async function redeploy(versionArg, options = {}) {
     console.log(`Publish triggered for v${sourceBuild.number}.`);
   } catch (err) {
     handleAuthError(err);
+    if (reportPublishRefusal(err)) process.exit(1);
     console.error('Publish failed:', err.message);
     process.exit(1);
   }
