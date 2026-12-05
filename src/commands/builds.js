@@ -499,13 +499,14 @@ async function download(versionArg, options = {}) {
 
   const projectIdForArchive = build.project_id != null ? build.project_id : config.projectId;
   const archiveEventCursor = await getMaxDeployEventIdForBuild(build.id);
+  const includeData = options.data !== false;
 
   const requestArchive = async () => {
     try {
-      return await fn.invoke('request-build-archive', {
-        buildId: String(build.id),
-        projectId: String(projectIdForArchive),
-      });
+      return await fn.invoke(
+        'request-build-archive',
+        archiveRequestBody(build.id, projectIdForArchive, includeData),
+      );
     } catch (err) {
       handleAuthError(err);
       console.error('Failed to invoke request-build-archive:', err.message);
@@ -517,9 +518,11 @@ async function download(versionArg, options = {}) {
   // only a fresh request-build-archive response carries a link that is valid now.
   let downloadLink = null;
   let archiveReady = false;
+  let readyResponse = null;
   const data = await requestArchive();
   if (data?.already_ready && data.archive_url) {
     downloadLink = data.archive_url;
+    readyResponse = data;
   } else if (data?.queued || data?.pending) {
     console.log('Archive generation queued — streaming progress (zip may take several minutes)…');
     try {
@@ -585,9 +588,10 @@ async function download(versionArg, options = {}) {
       process.exit(1);
     }
     downloadLink = ready.archive_url;
+    readyResponse = ready;
   }
 
-  const outFile = options.output || path.join(cwd, `build-v${build.number}.zip`);
+  const outFile = options.output || path.join(cwd, archiveFilename(readyResponse, build.number));
   console.log(`Downloading build v${build.number} → ${outFile}`);
 
   try {
@@ -597,6 +601,42 @@ async function download(versionArg, options = {}) {
     process.exit(1);
   }
   console.log('Download complete.');
+  for (const note of downloadNotes(readyResponse)) console.log(note);
+}
+
+const SELF_HOST_FORMS_DOCS_URL = 'https://docs.micropage.sh/docs/guides/self-host-forms/';
+
+function archiveRequestBody(buildId, projectId, includeData) {
+  return {
+    buildId: String(buildId),
+    projectId: String(projectId),
+    includeData: includeData === true,
+  };
+}
+
+// The filename comes from the server; keep only a plain .zip basename so it
+// can never place the file outside the current directory.
+function archiveFilename(response, buildNumber) {
+  const fallback = `build-v${buildNumber}.zip`;
+  const name = response && typeof response.filename === 'string' ? response.filename : '';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.zip$/.test(name)) return fallback;
+  return name;
+}
+
+// Notes reflect what the server actually returned, so an older edge function
+// that ignores includeData doesn't produce a misleading private-data note.
+function downloadNotes(response) {
+  const notes = [];
+  if (response?.includes_data === true) {
+    notes.push('private-data/ contains personal data; upload only site/.');
+  }
+  const forms = response?.forms;
+  if (forms && Number(forms.count) > 0 && !forms.endpoint) {
+    notes.push(
+      `Forms in this download aren't connected to a form service. Set forms_endpoint in [site] or see ${SELF_HOST_FORMS_DOCS_URL}.`,
+    );
+  }
+  return notes;
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -672,4 +712,14 @@ function downloadUrl(url, dest, redirectsLeft = MAX_REDIRECTS) {
   });
 }
 
-module.exports = { list, push, publish, redeploy, download, downloadUrl };
+module.exports = {
+  list,
+  push,
+  publish,
+  redeploy,
+  download,
+  downloadUrl,
+  archiveRequestBody,
+  archiveFilename,
+  downloadNotes,
+};

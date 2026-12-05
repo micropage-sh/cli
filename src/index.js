@@ -142,6 +142,7 @@ buildCmd
   .command('download [version]')
   .description('Download a build archive (zip) locally')
   .option('-o, --output <file>', 'Output file path')
+  .option('--no-data', 'Leave out form submissions and subscribers (private-data/)')
   .action((version, opts) => builds.download(version, opts));
 
 // ---------------------------------------------------------------------------

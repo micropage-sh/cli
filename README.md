@@ -144,7 +144,7 @@ When you create a new project, the CLI also scaffolds:
 | `micropage publish` | Push then deploy the site live. If the page has errors, the draft is saved but not published |
 | `micropage builds list [--json]` | List builds for the current project |
 | `micropage builds redeploy [version]` | Re-publish an older build as a new deploy. Refused if that build's page has errors |
-| `micropage builds download [version] [-o file]` | Download a deployed build archive as a `.zip` file |
+| `micropage builds download [version] [-o file] [--no-data]` | Download a deployed build archive as a `.zip` file. `--no-data` leaves out `private-data/` |
 
 **Errors block publishing:**
 
@@ -165,6 +165,8 @@ When you create a new project, the CLI also scaffolds:
 - If you omit `version`, the CLI downloads the latest deployed build.
 - The first time you request an archive for a build, the server may need a short time to prepare it; the CLI will wait and then download once ready.
 - By default the archive is saved as `build-v<version>.zip` in the current directory; use `-o` to change the output path.
+- The zip holds `site/` (the static site; upload only this folder), `private-data/` (`submissions.csv` and `subscribers.csv`, personal data that should never be published; left out with `--no-data`) and a `README.txt`.
+- Forms in a download never send to Micropage. Set `forms_endpoint:` in `[site]` to point them at your own form service; see [Self-host your forms](https://docs.micropage.sh/docs/guides/self-host-forms/).
 
 ### Links
 
