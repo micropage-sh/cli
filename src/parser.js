@@ -98,7 +98,7 @@ function mapLine(map, line) {
 
 /**
  * Write raw content to landing.page in the given directory.
- * Used by `micropage pull` to save the latest build content locally.
+ * Used by `micropage projects pull` to save the pulled build content locally.
  */
 function writePageFile(dir, content) {
   const dest = path.join(dir, 'landing.page');

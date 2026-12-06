@@ -26,6 +26,15 @@ const {
 const { BUILD_COMPILER_URL, projectUrl } = require('../config');
 const { parserError } = require('../parser-error');
 const { formatTable, formatDate } = require('../utils');
+const {
+  UNCONFIRMED_HASH,
+  pageHash,
+  classifyPush,
+  refusalLines,
+  fetchActiveBuild,
+  loadPageSync,
+  trySavePageSync,
+} = require('../page-sync');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -159,6 +168,38 @@ async function push(options = {}) {
     process.exit(1);
   }
 
+  // Checked before any upload or insert so a refusal leaves nothing behind.
+  // expectedActiveId is what the compare-and-set below expects to replace.
+  const force = !!options.force;
+  let expectedActiveId = null;
+  let checkedSourceHash = null;
+  if (!force) {
+    let active;
+    try {
+      active = await fetchActiveBuild(db, config.projectId);
+    } catch (err) {
+      handleAuthError(err);
+      console.error(`Could not check the remote page: ${err.message}. Nothing was pushed.`);
+      process.exit(1);
+    }
+    expectedActiveId = active.activeBuildId;
+    checkedSourceHash = active.build ? pageHash(active.build.raw_content) : null;
+    const verdict = classifyPush({
+      localText: rawContent,
+      remote: active.build,
+      baseline: loadPageSync(cwd, config.projectId),
+      configBuildId: config.buildId,
+    });
+    if (!verdict.proceed) {
+      const command = options.commandName || 'micropage push';
+      for (const line of refusalLines({ state: verdict.state, remote: active.build, localText: rawContent, map: lineMap, command })) {
+        console.error(line);
+      }
+      process.exit(1);
+    }
+    if (verdict.note) console.log(verdict.note);
+  }
+
   // Upload new files in assets/ to project Files before parsing,
   // so `img: <- name` lookups can resolve against just-uploaded files.
   try {
@@ -250,7 +291,6 @@ async function push(options = {}) {
     } else {
       const results = await db.from('builds').eq('id', build.id).update({ json_content: jsonContent });
       build = (Array.isArray(results) && results[0]) || build;
-      console.log(`Created build v${build.number}.`);
     }
   } catch (err) {
     if (!isDraft) await discardBuild(build.id);
@@ -259,15 +299,48 @@ async function push(options = {}) {
     process.exit(1);
   }
 
-  // Persist buildId and align project.active_build_id (editor / publish default)
-  setProjectConfig(cwd, { ...config, buildId: build.id });
+  const recordSync = (sourceHash) => trySavePageSync(cwd, {
+    projectId: config.projectId,
+    buildId: build.id,
+    sourceHash,
+    localHash: pageHash(rawContent),
+  });
+
+  // Align project.active_build_id (editor / publish default). A new build only
+  // replaces the active build the guard checked; if another one became active
+  // meanwhile, the new build is discarded rather than hiding that change.
+  let activated;
   try {
-    await setActiveBuildId(config.projectId, build.id);
+    if (!isDraft && !force) {
+      let q = db.from('projects').eq('id', config.projectId);
+      q = expectedActiveId == null ? q.is('active_build_id', 'null') : q.eq('active_build_id', expectedActiveId);
+      const rows = await q.update({ active_build_id: build.id });
+      activated = Array.isArray(rows) && rows.length > 0;
+    } else {
+      await setActiveBuildId(config.projectId, build.id);
+      activated = true;
+    }
   } catch (err) {
+    if (!isDraft) console.log(`Created build v${build.number}.`);
+    setProjectConfig(cwd, { ...config, buildId: build.id });
+    // Whether the PATCH landed is unknown: record the remote as the guard saw
+    // it, so a retry reads as unchanged (PATCH failed) or same (it landed).
+    // With --force the remote was never read, so the old record stays.
+    if (!force) recordSync(checkedSourceHash);
     handleAuthError(err);
     console.error('Failed to set active build:', err.message);
     process.exit(1);
   }
+
+  if (!activated) {
+    await discardBuild(build.id);
+    console.error('Not pushed: the page changed remotely during this push. Run the command again to see what changed.');
+    process.exit(1);
+  }
+
+  if (!isDraft) console.log(`Created build v${build.number}.`);
+  setProjectConfig(cwd, { ...config, buildId: build.id });
+  recordSync(pageHash(rawContent));
 
   return { build, diagnostics, lineMap };
 }
@@ -284,7 +357,7 @@ async function publish(options = {}) {
   let pushed = null;
   if (!options.noPush) {
     console.log('Pushing local content…');
-    pushed = await push({ ...options, skipPublish: true });
+    pushed = await push({ ...options, skipPublish: true, commandName: 'micropage publish' });
   }
 
   // The server refuses a build whose page has errors; stop here so the errors
@@ -373,7 +446,7 @@ async function redeploy(versionArg, options = {}) {
     if (buildNumber !== undefined) {
       sourceBuild = await db
         .from('builds')
-        .select('id,number,status')
+        .select('id,number,status,raw_content')
         .eq('project_id', config.projectId)
         .eq('number', buildNumber)
         .single();
@@ -385,7 +458,7 @@ async function redeploy(versionArg, options = {}) {
       }
       sourceBuild = await db
         .from('builds')
-        .select('id,number,status')
+        .select('id,number,status,raw_content')
         .eq('id', config.buildId)
         .single();
     }
@@ -429,6 +502,25 @@ async function redeploy(versionArg, options = {}) {
       projectId: config.projectId,
     });
     console.log(`Publish triggered for v${sourceBuild.number}.`);
+    // Unless the local files already hold the redeployed page, an unconfirmed
+    // source makes the next push from them read as "behind".
+    let localHash = null;
+    try {
+      localHash = pageHash(readPageFilesWithMap(cwd).text);
+    } catch {
+      // no .page files: nothing local to compare
+    }
+    const matches = localHash !== null && sourceBuild.raw_content != null
+      && pageHash(sourceBuild.raw_content) === localHash;
+    trySavePageSync(cwd, {
+      projectId: config.projectId,
+      buildId: sourceBuild.id,
+      sourceHash: matches ? localHash : UNCONFIRMED_HASH,
+      localHash,
+    });
+    if (!matches) {
+      console.log('Your local files are unchanged; run "micropage projects pull" before editing this version.');
+    }
   } catch (err) {
     handleAuthError(err);
     if (reportPublishRefusal(err)) {

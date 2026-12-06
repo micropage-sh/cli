@@ -38,6 +38,7 @@ function jsonResponse(status, body) {
 /** In-memory `builds` / `projects` tables behind the db.from() builder shape. */
 function makeFakeDb(builds) {
   const ops = [];
+  const project = { active_build_id: null };
   const behavior = { emptyInsert: false, failBuildUpdate: false };
   let nextId = 500;
   const from = (table) => {
@@ -45,8 +46,10 @@ function makeFakeDb(builds) {
     const q = {
       select() { return q; },
       eq(col, val) { filters[col] = val; return q; },
+      is(col, val) { filters[col] = val === 'null' ? null : val; return q; },
       async single() {
         ops.push({ table, op: 'select', filters: { ...filters } });
+        if (table === 'projects') return { ...project };
         return builds.find((b) => String(b.id) === String(filters.id)) || null;
       },
       async insert(data) {
@@ -58,6 +61,11 @@ function makeFakeDb(builds) {
       },
       async update(data) {
         ops.push({ table, op: 'update', data, filters: { ...filters } });
+        if (table === 'projects') {
+          if ('active_build_id' in filters && String(filters.active_build_id) !== String(project.active_build_id)) return [];
+          Object.assign(project, data);
+          return [{ ...project }];
+        }
         if (table !== 'builds') return [];
         if (behavior.failBuildUpdate) throw new Error('update rejected');
         const row = builds.find((b) => String(b.id) === String(filters.id));
@@ -68,7 +76,7 @@ function makeFakeDb(builds) {
     };
     return q;
   };
-  return { from, ops, behavior };
+  return { from, ops, behavior, project };
 }
 
 describe('build push parses with the target build id', () => {

@@ -77,7 +77,7 @@ projectCmd
 
 projectCmd
   .command('pull')
-  .description('Pull latest build raw content → local landing.page')
+  .description('Pull the active build raw content → local landing.page')
   .action(() => projects.pull());
 
 projectCmd
@@ -91,6 +91,7 @@ projectCmd
   .description('Push local content and publish it live — alias for `micropage publish`')
   .option('-w, --watch', 'Stream build/deploy events after triggering publish')
   .option('--strict', 'Fail when the parser reports errors or warnings; hints never fail')
+  .option('-f, --force', 'Push even when the remote page changed since this folder last synced (overwrites it)')
   .action((opts) => builds.publish(opts));
 
 projectCmd
@@ -153,6 +154,7 @@ program
   .command('push')
   .description('Merge local .page files and save as a draft build')
   .option('--strict', 'Fail when the parser reports errors or warnings; hints never fail')
+  .option('-f, --force', 'Push even when the remote page changed since this folder last synced (overwrites it)')
   .action((opts) => builds.push(opts));
 
 program
@@ -160,6 +162,7 @@ program
   .description('Push local content and publish it live')
   .option('-w, --watch', 'Stream build/deploy events after triggering publish')
   .option('--strict', 'Fail when the parser reports errors or warnings; hints never fail')
+  .option('-f, --force', 'Push even when the remote page changed since this folder last synced (overwrites it)')
   .action((opts) => builds.publish(opts));
 
 // check and fix exit 1 only for problems found in the pages; anything

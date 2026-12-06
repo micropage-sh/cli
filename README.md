@@ -51,7 +51,7 @@ micropage push
 # Publish the current draft (deploys it live)
 micropage publish
 
-# Pull the latest remote build content to landing.page
+# Pull the remote active build content to landing.page
 micropage projects pull
 
 # Open the live site in the browser
@@ -124,7 +124,7 @@ See [`micropage posts`](#posts) below for the full command set.
 | `micropage projects show [id] [--json]` | Show project + latest build details |
 | `micropage projects create <name> [-d domain]` | Create a project and init local folder. Omit `-d` to let the API assign `{slugified-name}-{6 hex}` (unique `<slug>.micropage.live` label, max 58 chars). Use `-d` only to override the slug. |
 | `micropage projects fetch <uuid\|domain>` | Fetch an existing project and init local folder (includes storage → `./assets` sync) |
-| `micropage projects pull` | Pull latest build raw content → `landing.page`, then sync `./assets` with project storage (1:1) |
+| `micropage projects pull` | Pull the active build's raw content (or the newest build when none is active) → `landing.page`, then sync `./assets` with project storage (1:1) |
 | `micropage projects delete [-y]` | Delete project (remote + local `.micropage/`) |
 | `micropage projects deploy <uuid> <token> [-w]` | CI: read `.page` files, create build, and publish with a deploy token (Pro+). No login. If the page has errors, the build is saved as a draft, nothing is published and the command exits 1. |
 
@@ -140,8 +140,8 @@ When you create a new project, the CLI also scaffolds:
 |---|---|
 | `micropage check [dir] [--strict] [--json] [--diff]` | Report problems in the local `.page` files without saving a build, uploading assets or changing anything |
 | `micropage fix [dir] [-y]` | Check, then apply suggested fixes to the local `.page` files, asking about each one |
-| `micropage push` | Merge local `.page` files and save as a draft build |
-| `micropage publish` | Push then deploy the site live. If the page has errors, the draft is saved but not published |
+| `micropage push [-f]` | Merge local `.page` files and save as a draft build. Refused if the remote page changed since this folder last synced, unless `-f`/`--force` |
+| `micropage publish [-f]` | Push then deploy the site live. If the page has errors, the draft is saved but not published. Same remote-change check and `-f`/`--force` as `push` |
 | `micropage builds list [--json]` | List builds for the current project |
 | `micropage builds redeploy [version]` | Re-publish an older build as a new deploy. Refused if that build's page has errors |
 | `micropage builds download [version] [-o file] [--no-data]` | Download a deployed build archive as a `.zip` file. `--no-data` leaves out `private-data/` |
@@ -253,6 +253,8 @@ Each project folder has a `.micropage/project.json` file that stores:
 - `buildId` — the ID of the last draft/deployed build (auto-updated by push/pull)
 - `domain` — the project slug; the site lives at `<domain>.micropage.live`
 - `name` — the project name
+
+Next to it, `.micropage/page-sync.json` records what the page looked like the last time this folder synced with the project (on `projects pull`, `projects fetch`, `projects create`, `push` and `publish`): a hash of the remote active build's page and a hash of the local `.page` files. Before saving, `push`, `publish` and `projects publish` compare the project's active build against it. If the remote page changed since then (for example in the web editor), nothing is uploaded or saved: the command prints which lines and `[site]` settings differ and exits 1. Run `micropage projects pull` to take the remote version (it overwrites `landing.page`), or pass `--force` to overwrite the remote. A folder without this file falls back on `buildId`. After `builds redeploy`, a push from the unchanged local files is refused until you run `micropage projects pull` (or the files already match the redeployed page). `projects deploy` (deploy tokens, CI) does not check.
 
 Add `.micropage/` to your `.gitignore` if you share the content folder.
 

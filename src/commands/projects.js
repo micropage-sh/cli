@@ -15,7 +15,8 @@ const {
 } = require('../supabase');
 const { getProjectConfig, setProjectConfig } = require('../auth');
 const { fetchProjectByUserRef, fetchProjectFromConfig } = require('../project-ref');
-const { writePageFile } = require('../parser');
+const { writePageFile, readPageFilesWithMap } = require('../parser');
+const { pageHash, fetchActiveBuild, trySavePageSync } = require('../page-sync');
 const { formatTable, formatDate } = require('../utils');
 const { syncAssets } = require('./files');
 
@@ -120,6 +121,33 @@ async function getLatestBuild(projectId) {
     .order('number', 'desc')
     .limit(1)
     .single();
+}
+
+// The page `push` compares against: the active build, or the newest build
+// when none is active.
+async function getPullBuild(projectId) {
+  const { build } = await fetchActiveBuild(db, projectId);
+  if (build) return build;
+  return getLatestBuild(projectId);
+}
+
+function localPageHash(dir) {
+  try {
+    return pageHash(readPageFilesWithMap(dir).text);
+  } catch {
+    return null;
+  }
+}
+
+// After writing `build`'s page into `dir`: the remote as pulled, and the local
+// files as they now merge (other *.page files are kept, so they can differ).
+function recordPulled(dir, projectId, build) {
+  trySavePageSync(dir, {
+    projectId,
+    buildId: build.id,
+    sourceHash: pageHash(build.raw_content),
+    localHash: localPageHash(dir),
+  });
 }
 
 async function pullStorageSync(cwd) {
@@ -289,6 +317,7 @@ async function create(name, options = {}) {
   fs.mkdirSync(path.join(dir, 'posts'), { recursive: true });
 
   copyExamplesAndAssetsIntoProject(dir);
+  trySavePageSync(dir, { projectId: project.id, buildId: null, sourceHash: null, localHash: localPageHash(dir) });
 
   // PROJECT_AGENT metadata for local agents and tools
   try {
@@ -309,7 +338,7 @@ async function create(name, options = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// project pull  (remote latest build -> local landing.page)
+// project pull  (remote active build -> local landing.page)
 // ---------------------------------------------------------------------------
 
 async function pull(options = {}) {
@@ -322,7 +351,7 @@ async function pull(options = {}) {
 
   let build;
   try {
-    build = await getLatestBuild(config.projectId);
+    build = await getPullBuild(config.projectId);
   } catch (err) {
     handleAuthError(err);
     console.error('Failed to fetch build:', err.message);
@@ -355,6 +384,7 @@ async function pull(options = {}) {
 
   const dest = writePageFile(cwd, build.raw_content);
   setProjectConfig(cwd, { ...config, buildId: build.id });
+  recordPulled(cwd, config.projectId, build);
 
   console.log(`Pulled build v${build.number} (${build.status}) → ${dest}`);
   try {
@@ -407,8 +437,8 @@ async function fetch(uuidOrDomain) {
   });
   fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
 
-  // Optionally pull latest build content
-  const build = await getLatestBuild(project.id).catch(() => null);
+  // Optionally pull the active (or latest) build content
+  const build = await getPullBuild(project.id).catch(() => null);
   if (build?.raw_content) {
     writePageFile(dir, build.raw_content);
     setProjectConfig(dir, {
@@ -418,6 +448,7 @@ async function fetch(uuidOrDomain) {
       name: project.name || name,
       buildId: build.id,
     });
+    recordPulled(dir, project.id, build);
     console.log(`Fetched project: ${name} (build v${build.number}) → ${dir}`);
     if (project.uuid) console.log('UUID:', project.uuid);
   } else {
