@@ -8,6 +8,7 @@
  *
  * Supports:
  *  - db.from(table)  – PostgREST query builder
+ *  - db.rpc(name, args)  – PostgREST function call
  *  - fn.invoke(name, body?)  – edge function calls
  */
 
@@ -268,6 +269,7 @@ function buildQuery(table) {
 
 const db = {
   from: (table) => buildQuery(table),
+  rpc: (name, args = {}) => request('POST', `${SUPABASE_URL}/rest/v1/rpc/${name}`, args),
 };
 
 // ---------------------------------------------------------------------------

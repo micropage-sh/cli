@@ -16,6 +16,7 @@ process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 
 const supabase = require('../src/supabase');
+const { makeRpc, rpcError } = require('./save-page-fake');
 
 class ExitCalled extends Error {
   constructor(code) {
@@ -35,11 +36,12 @@ function jsonResponse(status, body) {
   });
 }
 
-/** In-memory `builds` / `projects` tables behind the db.from() builder shape. */
+/** In-memory `builds` / `projects` tables behind the db.from() / db.rpc() shapes. */
 function makeFakeDb(builds) {
   const ops = [];
-  const project = { active_build_id: null };
-  const behavior = { emptyInsert: false, failBuildUpdate: false };
+  const rpcCalls = [];
+  const project = { active_build_id: null, page_revision: 0 };
+  const behavior = { emptyInsert: false, rpcError: null };
   let nextId = 500;
   const from = (table) => {
     const filters = {};
@@ -67,7 +69,6 @@ function makeFakeDb(builds) {
           return [{ ...project }];
         }
         if (table !== 'builds') return [];
-        if (behavior.failBuildUpdate) throw new Error('update rejected');
         const row = builds.find((b) => String(b.id) === String(filters.id));
         if (!row) return [];
         Object.assign(row, data);
@@ -76,7 +77,8 @@ function makeFakeDb(builds) {
     };
     return q;
   };
-  return { from, ops, behavior, project };
+  const rpc = makeRpc({ builds, project, calls: rpcCalls, behavior });
+  return { from, rpc, ops, rpcCalls, behavior, project };
 }
 
 describe('build push parses with the target build id', () => {
@@ -109,6 +111,7 @@ describe('build push parses with the target build id', () => {
     out = [];
 
     saved.from = supabase.db.from;
+    saved.rpc = supabase.db.rpc;
     saved.invoke = supabase.fn.invoke;
     saved.token = supabase.getValidAccessToken;
     saved.upload = supabase.uploadAssetsWithToken;
@@ -118,6 +121,7 @@ describe('build push parses with the target build id', () => {
     saved.fetch = global.fetch;
 
     supabase.db.from = fakeDb.from;
+    supabase.db.rpc = fakeDb.rpc;
     supabase.fn.invoke = async (name, body) => {
       invocations.push({ name, body });
       if (failDeleteBuild && name === 'delete-build') throw new Error('publisher unavailable');
@@ -146,6 +150,7 @@ describe('build push parses with the target build id', () => {
 
   afterEach(() => {
     supabase.db.from = saved.from;
+    supabase.db.rpc = saved.rpc;
     supabase.fn.invoke = saved.invoke;
     supabase.getValidAccessToken = saved.token;
     supabase.uploadAssetsWithToken = saved.upload;
@@ -192,10 +197,13 @@ describe('build push parses with the target build id', () => {
     assert.equal(parseBodies[0].build_id, newBuild.id);
     assert.notEqual(parseBodies[0].build_id, 7, 'not the previous build id');
 
-    const update = fakeDb.ops.find((o) => o.op === 'update' && o.table === 'builds');
-    assert.ok(fakeDb.ops.indexOf(update) > insertIdx);
-    assert.equal(String(update.filters.id), String(newBuild.id));
-    assert.deepEqual(update.data, { json_content: { pages: [] } });
+    assert.equal(fakeDb.ops.filter((o) => o.op === 'update').length, 0, 'saved through save_page, not PATCH');
+    assert.equal(fakeDb.rpcCalls.length, 1);
+    const { args } = fakeDb.rpcCalls[0];
+    assert.equal(String(args.p_build_id), String(newBuild.id));
+    assert.deepEqual(args.p_json_content, { pages: [] });
+    assert.equal(args.p_raw_content, inserted.raw_content);
+    assert.equal(fakeDb.project.active_build_id, newBuild.id);
 
     assert.ok(out.includes(`Created build v${newBuild.number}.`));
     assert.equal(readConfig().buildId, newBuild.id);
@@ -217,9 +225,9 @@ describe('build push parses with the target build id', () => {
     assert.equal(await run(() => buildsCmd.push()), 0);
     assert.equal(fakeDb.ops.filter((o) => o.op === 'insert').length, 0);
     assert.equal(parseBodies[0].build_id, 42);
-    const update = fakeDb.ops.find((o) => o.op === 'update' && o.table === 'builds');
-    assert.equal(String(update.filters.id), '42');
-    assert.deepEqual(update.data.json_content, { pages: [] });
+    assert.equal(fakeDb.ops.filter((o) => o.op === 'update').length, 0);
+    assert.equal(String(fakeDb.rpcCalls[0].args.p_build_id), '42');
+    assert.deepEqual(fakeDb.rpcCalls[0].args.p_json_content, { pages: [] });
     assert.ok(out.includes('Updated build v4.'));
   });
 
@@ -234,13 +242,13 @@ describe('build push parses with the target build id', () => {
     assert.equal(readConfig().buildId, undefined, 'config not pointed at the discarded build');
   });
 
-  test('json_content update failure on a new build removes the row and exits 1', async () => {
+  test('save_page rejecting a new build removes the row and exits 1', async () => {
     writeConfig({ projectId: 3 });
-    fakeDb.behavior.failBuildUpdate = true;
+    fakeDb.behavior.rpcError = rpcError(400, 'PT400', 'invalid_argument');
 
     assert.equal(await run(() => buildsCmd.push()), 1);
     assert.deepEqual(invocations, [{ name: 'delete-build', body: { build_id: builds[0].id } }]);
-    assert.ok(out.includes('Push failed: update rejected'));
+    assert.ok(out.includes('Push failed: invalid_argument'));
     assert.equal(readConfig().buildId, undefined);
   });
 
@@ -309,7 +317,7 @@ describe('build push parses with the target build id', () => {
     parseResponse = { pages: [], diagnostics: [missingAlt] };
 
     assert.equal(await run(() => buildsCmd.push({ strict: true })), 1);
-    assert.equal(fakeDb.ops.filter((o) => o.op === 'update').length, 0, 'no json_content PATCH');
+    assert.equal(fakeDb.rpcCalls.length, 0, 'nothing saved');
     const newBuild = builds.find((b) => b.id !== 7);
     assert.deepEqual(invocations, [{ name: 'delete-build', body: { build_id: newBuild.id } }]);
     assert.ok(out.includes('Build not saved: --strict found 1 warning.'));
@@ -322,7 +330,7 @@ describe('build push parses with the target build id', () => {
     parseResponse = { pages: [], diagnostics: [{ ...missingAlt, severity: 'error', code: 'dropped-block' }] };
 
     assert.equal(await run(() => buildsCmd.push({ strict: true })), 1);
-    assert.equal(fakeDb.ops.filter((o) => o.op === 'update').length, 0);
+    assert.equal(fakeDb.rpcCalls.length, 0);
     assert.deepEqual(invocations, []);
   });
 

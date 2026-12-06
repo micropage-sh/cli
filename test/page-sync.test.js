@@ -266,11 +266,12 @@ describe('fetchActiveBuild', () => {
       calls,
       from(table) {
         const filters = {};
+        let columns = '*';
         const q = {
-          select() { return q; },
+          select(cols) { columns = cols; return q; },
           eq(c, v) { filters[c] = v; return q; },
           async single() {
-            calls.push({ table, filters: { ...filters } });
+            calls.push({ table, columns, filters: { ...filters } });
             if (table === 'projects') return project;
             return builds.find((b) => String(b.id) === String(filters.id)) || null;
           },
@@ -280,23 +281,35 @@ describe('fetchActiveBuild', () => {
     };
   }
 
-  test('reads the project then the build at active_build_id', async () => {
-    const db = fakeDb({ active_build_id: 9 }, [{ id: 9, number: 3, status: 'deployed', raw_content: 'x' }]);
+  test('reads the project (with page_revision) then the build at active_build_id', async () => {
+    const db = fakeDb({ active_build_id: 9, page_revision: 14 }, [{ id: 9, number: 3, status: 'deployed', raw_content: 'x' }]);
     const r = await fetchActiveBuild(db, 5);
     assert.equal(r.activeBuildId, 9);
+    assert.equal(r.pageRevision, 14);
     assert.equal(r.build.number, 3);
     assert.deepEqual(db.calls.map((c) => c.table), ['projects', 'builds']);
+    assert.deepEqual(db.calls[0].columns.split(',').sort(), ['active_build_id', 'page_revision']);
   });
 
-  test('no active build: no build query', async () => {
-    const db = fakeDb({ active_build_id: null }, []);
-    assert.deepEqual(await fetchActiveBuild(db, 5), { activeBuildId: null, build: null });
+  test('revision 0 is kept, not treated as missing', async () => {
+    const db = fakeDb({ active_build_id: 9, page_revision: 0 }, [{ id: 9, number: 3, status: 'draft', raw_content: 'x' }]);
+    assert.equal((await fetchActiveBuild(db, 5)).pageRevision, 0);
+  });
+
+  test('no active build: no build query, revision still returned', async () => {
+    const db = fakeDb({ active_build_id: null, page_revision: 2 }, []);
+    assert.deepEqual(await fetchActiveBuild(db, 5), { activeBuildId: null, pageRevision: 2, build: null });
     assert.equal(db.calls.length, 1);
   });
 
-  test('active build not readable: build is null, id kept', async () => {
-    const db = fakeDb({ active_build_id: 9 }, []);
-    assert.deepEqual(await fetchActiveBuild(db, 5), { activeBuildId: 9, build: null });
+  test('active build not readable: build is null, id and revision kept', async () => {
+    const db = fakeDb({ active_build_id: 9, page_revision: 4 }, []);
+    assert.deepEqual(await fetchActiveBuild(db, 5), { activeBuildId: 9, pageRevision: 4, build: null });
+  });
+
+  test('project row without page_revision: revision is null', async () => {
+    const db = fakeDb({ active_build_id: null }, []);
+    assert.equal((await fetchActiveBuild(db, 5)).pageRevision, null);
   });
 });
 

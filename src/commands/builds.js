@@ -169,10 +169,11 @@ async function push(options = {}) {
   }
 
   // Checked before any upload or insert so a refusal leaves nothing behind.
-  // expectedActiveId is what the compare-and-set below expects to replace.
+  // expectedRevision is what save_page checks the page is still at.
   const force = !!options.force;
-  let expectedActiveId = null;
+  let expectedRevision = null;
   let checkedSourceHash = null;
+  let baseline = null;
   if (!force) {
     let active;
     try {
@@ -182,12 +183,17 @@ async function push(options = {}) {
       console.error(`Could not check the remote page: ${err.message}. Nothing was pushed.`);
       process.exit(1);
     }
-    expectedActiveId = active.activeBuildId;
+    if (active.pageRevision == null) {
+      console.error('Could not check the remote page: the server did not report a page revision. Nothing was pushed.');
+      process.exit(1);
+    }
+    expectedRevision = active.pageRevision;
     checkedSourceHash = active.build ? pageHash(active.build.raw_content) : null;
+    baseline = loadPageSync(cwd, config.projectId);
     const verdict = classifyPush({
       localText: rawContent,
       remote: active.build,
-      baseline: loadPageSync(cwd, config.projectId),
+      baseline,
       configBuildId: config.buildId,
     });
     if (!verdict.proceed) {
@@ -280,25 +286,6 @@ async function push(options = {}) {
     console.log(`Including llms.txt (${Buffer.byteLength(llmsTxt, 'utf8')} bytes).`);
   }
 
-  try {
-    if (isDraft) {
-      const results = await db
-        .from('builds')
-        .eq('id', existingBuild.id)
-        .update({ raw_content: rawContent, json_content: jsonContent });
-      build = Array.isArray(results) ? results[0] : existingBuild;
-      console.log(`Updated build v${existingBuild.number}.`);
-    } else {
-      const results = await db.from('builds').eq('id', build.id).update({ json_content: jsonContent });
-      build = (Array.isArray(results) && results[0]) || build;
-    }
-  } catch (err) {
-    if (!isDraft) await discardBuild(build.id);
-    handleAuthError(err);
-    console.error('Push failed:', err.message);
-    process.exit(1);
-  }
-
   const recordSync = (sourceHash) => trySavePageSync(cwd, {
     projectId: config.projectId,
     buildId: build.id,
@@ -306,39 +293,83 @@ async function push(options = {}) {
     localHash: pageHash(rawContent),
   });
 
-  // Align project.active_build_id (editor / publish default). A new build only
-  // replaces the active build the guard checked; if another one became active
-  // meanwhile, the new build is discarded rather than hiding that change.
-  let activated;
+  // Nothing was saved and the remote has moved past what the guard read.
+  // Record that remote as checked, but pair it with a local hash only when
+  // the local files are known to match it; otherwise the next run would call
+  // these unsynced files unchanged ("behind") and suggest a pull over them.
+  function recordConflictBaseline() {
+    if (force) return;
+    const localHash = pageHash(rawContent);
+    let syncedLocal = null;
+    if (checkedSourceHash === localHash) syncedLocal = localHash;
+    else if (baseline && baseline.sourceHash === checkedSourceHash) syncedLocal = baseline.localHash;
+    trySavePageSync(cwd, {
+      projectId: config.projectId,
+      buildId: baseline?.buildId ?? config.buildId ?? null,
+      sourceHash: checkedSourceHash,
+      localHash: syncedLocal,
+    });
+  }
+
+  // One transaction writes the content and makes the build active, provided
+  // the page is still at the revision the guard read (any revision with --force).
+  let saved;
   try {
-    if (!isDraft && !force) {
-      let q = db.from('projects').eq('id', config.projectId);
-      q = expectedActiveId == null ? q.is('active_build_id', 'null') : q.eq('active_build_id', expectedActiveId);
-      const rows = await q.update({ active_build_id: build.id });
-      activated = Array.isArray(rows) && rows.length > 0;
-    } else {
-      await setActiveBuildId(config.projectId, build.id);
-      activated = true;
-    }
+    saved = await db.rpc('save_page', {
+      p_project_id: config.projectId,
+      p_build_id: build.id,
+      p_raw_content: rawContent,
+      p_json_content: jsonContent,
+      p_expected_revision: force ? null : expectedRevision,
+    });
   } catch (err) {
+    const reason = err.data && typeof err.data === 'object' ? err.data.message : null;
+    if (err.status === 409 && reason === 'page_revision_conflict') {
+      if (!isDraft) await discardBuild(build.id);
+      recordConflictBaseline();
+      console.error('Not pushed: the page changed remotely during this push. Run the command again to see what changed.');
+      process.exit(1);
+    }
+    if (err.status === 409 && reason === 'build_not_editable') {
+      if (!isDraft) await discardBuild(build.id);
+      console.error(`Not pushed: build v${build.number} started publishing during this push, so nothing was saved. Run the command again to push to a new draft.`);
+      process.exit(1);
+    }
+    // Any other answer from PostgREST means the transaction rolled back.
+    if (err.status >= 400 && err.status < 500) {
+      if (!isDraft && reason !== 'build_not_found') await discardBuild(build.id);
+      handleAuthError(err);
+      if (err.status === 404 && err.data?.code === 'PGRST202') {
+        console.error('Push failed: the server does not have the save_page function this CLI version needs. Nothing was saved.');
+      } else if (err.status === 404 && reason === 'build_not_found') {
+        console.error('Push failed: the build was deleted while pushing. Nothing was saved. Run the command again.');
+      } else if (err.status === 404 && reason === 'project_not_found') {
+        console.error('Push failed: the project was not found. Nothing was saved.');
+      } else {
+        console.error('Push failed:', err.message);
+      }
+      process.exit(1);
+    }
     if (!isDraft) console.log(`Created build v${build.number}.`);
     setProjectConfig(cwd, { ...config, buildId: build.id });
-    // Whether the PATCH landed is unknown: record the remote as the guard saw
-    // it, so a retry reads as unchanged (PATCH failed) or same (it landed).
+    // Whether the save landed is unknown: record the remote as the guard saw
+    // it, so a retry reads as unchanged (it failed) or same (it landed).
     // With --force the remote was never read, so the old record stays.
     if (!force) recordSync(checkedSourceHash);
     handleAuthError(err);
-    console.error('Failed to set active build:', err.message);
+    console.error('Push failed:', err.message);
     process.exit(1);
   }
 
-  if (!activated) {
-    await discardBuild(build.id);
-    console.error('Not pushed: the page changed remotely during this push. Run the command again to see what changed.');
-    process.exit(1);
+  if (saved && typeof saved === 'object') {
+    build = {
+      ...build,
+      id: saved.build_id ?? build.id,
+      number: saved.build_number ?? build.number,
+      status: saved.build_status ?? build.status,
+    };
   }
-
-  if (!isDraft) console.log(`Created build v${build.number}.`);
+  console.log(`${isDraft ? 'Updated' : 'Created'} build v${build.number}.`);
   setProjectConfig(cwd, { ...config, buildId: build.id });
   recordSync(pageHash(rawContent));
 

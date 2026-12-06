@@ -17,6 +17,7 @@ process.env.USERPROFILE = tmpHome;
 
 const supabase = require('../src/supabase');
 const { pageHash, savePageSync, UNCONFIRMED_HASH } = require('../src/page-sync');
+const { makeRpc, rpcError } = require('./save-page-fake');
 
 class ExitCalled extends Error {
   constructor(code) {
@@ -54,6 +55,7 @@ describe('page guard on push / publish / pull', () => {
   let dir;
   let out;
   let ops;
+  let rpcCalls;
   let builds;
   let project;
   let invocations;
@@ -73,15 +75,17 @@ describe('page guard on push / publish / pull', () => {
 
     out = [];
     ops = [];
+    rpcCalls = [];
     invocations = [];
     uploads = 0;
     builds = [{ id: 7, number: 12, status: 'deployed', raw_content: NEW_REMOTE }];
-    project = { id: 3, active_build_id: 7, custom_domain: null };
-    behavior = { failActivate: false, onParse: null };
+    project = { id: 3, active_build_id: 7, page_revision: 5, custom_domain: null };
+    behavior = { onParse: null, beforeRpc: null, rpcError: null };
     let nextId = 500;
 
     for (const k of stubbed) saved[k] = supabase[k];
     saved.from = supabase.db.from;
+    saved.rpc = supabase.db.rpc;
     saved.invoke = supabase.fn.invoke;
     saved.invokeGet = supabase.fn.invokeGet;
     saved.exit = process.exit;
@@ -114,9 +118,8 @@ describe('page guard on push / publish / pull', () => {
         async update(data) {
           ops.push({ table, op: 'update', data, filters: { ...filters } });
           if (table === 'projects') {
-            if (behavior.failActivate) throw new Error('row locked');
-            if ('active_build_id' in filters && String(filters.active_build_id) !== String(project.active_build_id)) {
-              return [];
+            if ('active_build_id' in data && String(data.active_build_id) !== String(project.active_build_id)) {
+              project.page_revision += 1;
             }
             Object.assign(project, data);
             return [{ ...project }];
@@ -129,6 +132,7 @@ describe('page guard on push / publish / pull', () => {
       };
       return q;
     };
+    supabase.db.rpc = makeRpc({ builds, project, calls: rpcCalls, behavior });
     supabase.fn.invoke = async (name, body) => {
       invocations.push({ name, body });
       return {};
@@ -163,6 +167,7 @@ describe('page guard on push / publish / pull', () => {
   afterEach(() => {
     for (const k of stubbed) supabase[k] = saved[k];
     supabase.db.from = saved.from;
+    supabase.db.rpc = saved.rpc;
     supabase.fn.invoke = saved.invoke;
     supabase.fn.invokeGet = saved.invokeGet;
     process.exit = saved.exit;
@@ -181,6 +186,8 @@ describe('page guard on push / publish / pull', () => {
   const syncFile = () => path.join(dir, '.micropage', 'page-sync.json');
   const readSync = () => JSON.parse(fs.readFileSync(syncFile(), 'utf8'));
   const inserts = () => ops.filter((o) => o.op === 'insert');
+  const projectUpdates = () => ops.filter((o) => o.table === 'projects' && o.op === 'update');
+  const withoutTime = (state) => { const { syncedAt, ...rest } = state; return rest; };
 
   function baselineFromOldRemote() {
     savePageSync(dir, { projectId: 3, buildId: 6, sourceHash: pageHash(OLD_REMOTE), localHash: pageHash(OLD_REMOTE) });
@@ -195,6 +202,7 @@ describe('page guard on push / publish / pull', () => {
     assert.equal(uploads, 0);
     assert.equal(inserts().length, 0);
     assert.equal(ops.filter((o) => o.op === 'update').length, 0);
+    assert.equal(rpcCalls.length, 0);
     assert.deepEqual(invocations, []);
     assert.deepEqual(out, [
       'Not pushed: the page changed remotely since this folder last synced (now build v12, status deployed).',
@@ -238,28 +246,38 @@ describe('page guard on push / publish / pull', () => {
     assert.ok(!invocations.some((i) => i.name === 'publish-build'));
   });
 
-  test('--force skips the check and the compare-and-set', async () => {
+  test('--force skips the check and saves without an expected revision', async () => {
     writeConfig({ projectId: 3, buildId: 6 });
     baselineFromOldRemote();
 
     assert.equal(await run(() => buildsCmd.push({ force: true })), 0);
     assert.equal(ops.filter((o) => o.table === 'projects' && o.op === 'select').length, 0, 'remote not read');
     const newBuild = builds.find((b) => b.id >= 500);
-    const activate = ops.find((o) => o.table === 'projects' && o.op === 'update');
-    assert.deepEqual(activate.filters, { id: 3 });
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(rpcCalls[0].args.p_expected_revision, null);
+    assert.equal(rpcCalls[0].args.p_build_id, newBuild.id);
+    assert.equal(projectUpdates().length, 0);
     assert.equal(project.active_build_id, newBuild.id);
     assert.equal(readSync().sourceHash, pageHash(LOCAL));
   });
 
-  test('clean push: new build activated by compare-and-set, baseline written', async () => {
+  test('clean push: new build saved and activated by save_page at the revision read, baseline written', async () => {
     builds[0].raw_content = OLD_REMOTE;
     writeConfig({ projectId: 3, buildId: 6 });
     baselineFromOldRemote();
 
     assert.equal(await run(() => buildsCmd.push()), 0);
     const newBuild = builds.find((b) => b.id >= 500);
-    const activate = ops.find((o) => o.table === 'projects' && o.op === 'update');
-    assert.deepEqual(activate.filters, { id: 3, active_build_id: 7 });
+    assert.equal(rpcCalls.length, 1);
+    assert.deepEqual(rpcCalls[0].args, {
+      p_project_id: 3,
+      p_build_id: newBuild.id,
+      p_raw_content: newBuild.raw_content,
+      p_json_content: { pages: [] },
+      p_expected_revision: 5,
+    });
+    assert.equal(projectUpdates().length, 0, 'no separate activation PATCH');
+    assert.equal(ops.filter((o) => o.table === 'builds' && o.op === 'update').length, 0, 'no json_content PATCH');
     assert.equal(project.active_build_id, newBuild.id);
     assert.equal(readConfig().buildId, newBuild.id);
     const s = readSync();
@@ -271,21 +289,22 @@ describe('page guard on push / publish / pull', () => {
     assert.ok(out.includes(`Created build v${newBuild.number}.`));
   });
 
-  test('no active build: compare-and-set expects active_build_id is null', async () => {
+  test('no active build: the revision read is still sent', async () => {
     project.active_build_id = null;
+    project.page_revision = 2;
     writeConfig({ projectId: 3 });
 
     assert.equal(await run(() => buildsCmd.push()), 0);
-    const activate = ops.find((o) => o.table === 'projects' && o.op === 'update');
-    assert.deepEqual(activate.filters, { id: 3, active_build_id: null });
+    assert.equal(rpcCalls[0].args.p_expected_revision, 2);
+    assert.ok(project.active_build_id >= 500);
   });
 
-  test('compare-and-set miss: new build discarded, exit 1, config and baseline untouched', async () => {
+  test('revision conflict on a new build: build discarded, exit 1, config and baseline kept', async () => {
     builds[0].raw_content = OLD_REMOTE;
     writeConfig({ projectId: 3, buildId: 6 });
     baselineFromOldRemote();
-    const before = fs.readFileSync(syncFile(), 'utf8');
-    behavior.onParse = () => { project.active_build_id = 8; };
+    const before = readSync();
+    behavior.onParse = () => { project.active_build_id = 8; project.page_revision += 1; };
 
     assert.equal(await run(() => buildsCmd.push()), 1);
     const newBuild = builds.find((b) => b.id >= 500);
@@ -297,18 +316,153 @@ describe('page guard on push / publish / pull', () => {
     assert.ok(!out.some((l) => l.startsWith('Created build')));
     assert.equal(project.active_build_id, 8);
     assert.equal(readConfig().buildId, 6);
-    assert.equal(fs.readFileSync(syncFile(), 'utf8'), before);
+    assert.deepEqual(withoutTime(readSync()), withoutTime(before));
   });
 
-  test('failed activation records the remote as checked and exits 1', async () => {
+  test('draft reuse is guarded: an editor save during the push is not overwritten', async () => {
+    builds[0] = { id: 7, number: 12, status: 'draft', raw_content: OLD_REMOTE };
+    writeConfig({ projectId: 3, buildId: 7 });
+    savePageSync(dir, { projectId: 3, buildId: 7, sourceHash: pageHash(OLD_REMOTE), localHash: pageHash(OLD_REMOTE) });
+    behavior.beforeRpc = () => { builds[0].raw_content = NEW_REMOTE; project.page_revision += 1; };
+
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    assert.equal(rpcCalls[0].args.p_expected_revision, 5);
+    assert.equal(rpcCalls[0].args.p_build_id, 7);
+    assert.equal(builds[0].raw_content, NEW_REMOTE);
+    assert.deepEqual(invocations, [], 'the reused draft is never discarded');
+    assert.equal(
+      out[out.length - 1],
+      'Not pushed: the page changed remotely during this push. Run the command again to see what changed.',
+    );
+    assert.ok(!out.some((l) => l.startsWith('Updated build')));
+
+    // The next push sees the editor's change and refuses with the diff.
+    out.length = 0;
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    assert.equal(out[0], 'Not pushed: the page changed remotely since this folder last synced (now build v12, status draft).');
+  });
+
+  test('revision conflict in a folder without a sync record: the next push is refused as a conflict, not behind', async () => {
+    builds[0] = { id: 7, number: 12, status: 'draft', raw_content: OLD_REMOTE };
+    writeConfig({ projectId: 3, buildId: 7 });
+    behavior.beforeRpc = () => { builds[0].raw_content = NEW_REMOTE; project.page_revision += 1; };
+
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    const s = readSync();
+    assert.equal(s.sourceHash, pageHash(OLD_REMOTE));
+    assert.equal(s.localHash, null, 'local files never matched the remote');
+    assert.equal(s.buildId, 7);
+
+    behavior.beforeRpc = null;
+    out.length = 0;
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    assert.match(out[0], /^Not pushed: the page changed remotely since this folder last synced/);
+    assert.equal(builds[0].raw_content, NEW_REMOTE);
+  });
+
+  test('build_not_editable: the reused draft started publishing, nothing saved, exit 1', async () => {
+    builds[0] = { id: 7, number: 12, status: 'draft', raw_content: OLD_REMOTE };
+    writeConfig({ projectId: 3, buildId: 7 });
+    savePageSync(dir, { projectId: 3, buildId: 7, sourceHash: pageHash(OLD_REMOTE), localHash: pageHash(OLD_REMOTE) });
+    const before = fs.readFileSync(syncFile(), 'utf8');
+    behavior.beforeRpc = () => { builds[0].status = 'publishing'; };
+
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    assert.equal(
+      out[out.length - 1],
+      'Not pushed: build v12 started publishing during this push, so nothing was saved. Run the command again to push to a new draft.',
+    );
+    assert.equal(builds[0].raw_content, OLD_REMOTE);
+    assert.deepEqual(invocations, []);
+    assert.equal(fs.readFileSync(syncFile(), 'utf8'), before);
+    assert.equal(readConfig().buildId, 7);
+
+    // The rerun goes to a new draft once the publish has finished.
+    builds[0].status = 'deployed';
+    behavior.beforeRpc = null;
+    out.length = 0;
+    assert.equal(await run(() => buildsCmd.push()), 0, out.join('\n'));
+    assert.equal(inserts().length, 1);
+  });
+
+  test('build_not_editable on a new build discards it', async () => {
     builds[0].raw_content = OLD_REMOTE;
     writeConfig({ projectId: 3, buildId: 6 });
     baselineFromOldRemote();
-    behavior.failActivate = true;
+    behavior.rpcError = rpcError(409, 'PT409', 'build_not_editable', { build_id: 500, status: 'publishing' });
 
     assert.equal(await run(() => buildsCmd.push()), 1);
     const newBuild = builds.find((b) => b.id >= 500);
-    assert.ok(out.includes('Failed to set active build: row locked'));
+    assert.deepEqual(invocations, [{ name: 'delete-build', body: { build_id: newBuild.id } }]);
+    assert.match(out[out.length - 1], /^Not pushed: build v\d+ started publishing during this push, so nothing was saved\./);
+  });
+
+  test('save_page missing on the server (PGRST202): one clear line, new build discarded, baseline kept', async () => {
+    builds[0].raw_content = OLD_REMOTE;
+    writeConfig({ projectId: 3, buildId: 6 });
+    baselineFromOldRemote();
+    const before = fs.readFileSync(syncFile(), 'utf8');
+    behavior.rpcError = rpcError(404, 'PGRST202', 'Could not find the function public.save_page(p_build_id, ...) in the schema cache');
+
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    assert.equal(
+      out[out.length - 1],
+      'Push failed: the server does not have the save_page function this CLI version needs. Nothing was saved.',
+    );
+    assert.equal(invocations.length, 1);
+    assert.equal(invocations[0].name, 'delete-build');
+    assert.equal(fs.readFileSync(syncFile(), 'utf8'), before);
+    assert.equal(readConfig().buildId, 6);
+  });
+
+  test('a project row without page_revision stops a plain push before anything is uploaded', async () => {
+    delete project.page_revision;
+    builds[0].raw_content = OLD_REMOTE;
+    writeConfig({ projectId: 3, buildId: 6 });
+    baselineFromOldRemote();
+
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    assert.deepEqual(out, ['Could not check the remote page: the server did not report a page revision. Nothing was pushed.']);
+    assert.equal(uploads, 0);
+    assert.equal(inserts().length, 0);
+    assert.equal(rpcCalls.length, 0);
+  });
+
+  test('save_page build_not_found: plain sentence, nothing to discard, baseline kept', async () => {
+    builds[0].raw_content = OLD_REMOTE;
+    writeConfig({ projectId: 3, buildId: 6 });
+    baselineFromOldRemote();
+    const before = fs.readFileSync(syncFile(), 'utf8');
+    behavior.rpcError = rpcError(404, 'PT404', 'build_not_found');
+
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    assert.equal(out[out.length - 1], 'Push failed: the build was deleted while pushing. Nothing was saved. Run the command again.');
+    assert.deepEqual(invocations, []);
+    assert.equal(fs.readFileSync(syncFile(), 'utf8'), before);
+    assert.equal(readConfig().buildId, 6);
+  });
+
+  test('save_page project_not_found: plain sentence, new build discarded', async () => {
+    builds[0].raw_content = OLD_REMOTE;
+    writeConfig({ projectId: 3, buildId: 6 });
+    baselineFromOldRemote();
+    behavior.rpcError = rpcError(404, 'PT404', 'project_not_found');
+
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    assert.equal(out[out.length - 1], 'Push failed: the project was not found. Nothing was saved.');
+    assert.deepEqual(invocations.map((i) => i.name), ['delete-build']);
+  });
+
+  test('a save with an unknown outcome records the remote as checked and exits 1', async () => {
+    builds[0].raw_content = OLD_REMOTE;
+    writeConfig({ projectId: 3, buildId: 6 });
+    baselineFromOldRemote();
+    behavior.rpcError = new Error('fetch failed');
+
+    assert.equal(await run(() => buildsCmd.push()), 1);
+    const newBuild = builds.find((b) => b.id >= 500);
+    assert.ok(out.includes('Push failed: fetch failed'));
+    assert.deepEqual(invocations, [], 'the build may be active: not discarded');
     assert.equal(readConfig().buildId, newBuild.id);
     const s = readSync();
     assert.equal(s.sourceHash, pageHash(OLD_REMOTE));
@@ -316,25 +470,25 @@ describe('page guard on push / publish / pull', () => {
     assert.equal(s.buildId, newBuild.id);
   });
 
-  test('retry after a failed activation goes through', async () => {
+  test('retry after an unknown-outcome save goes through', async () => {
     builds[0].raw_content = OLD_REMOTE;
     writeConfig({ projectId: 3, buildId: 6 });
     baselineFromOldRemote();
-    behavior.failActivate = true;
+    behavior.rpcError = new Error('fetch failed');
     assert.equal(await run(() => buildsCmd.push()), 1);
 
-    behavior.failActivate = false;
+    behavior.rpcError = null;
     out.length = 0;
     assert.equal(await run(() => buildsCmd.push()), 0);
     assert.ok(!out.some((l) => l.startsWith('Not pushed')));
     assert.equal(project.active_build_id, readConfig().buildId);
   });
 
-  test('--force with a failed activation leaves the existing record untouched', async () => {
+  test('--force with an unknown-outcome save leaves the existing record untouched', async () => {
     writeConfig({ projectId: 3, buildId: 6 });
     baselineFromOldRemote();
     const before = fs.readFileSync(syncFile(), 'utf8');
-    behavior.failActivate = true;
+    behavior.rpcError = new Error('fetch failed');
 
     assert.equal(await run(() => buildsCmd.push({ force: true })), 1);
     assert.equal(fs.readFileSync(syncFile(), 'utf8'), before);
@@ -554,6 +708,22 @@ describe('page guard on push / publish / pull', () => {
     assert.match(builds.find((b) => b.id === forced).raw_content, /p: one more line/);
   });
 
+  test('--force on a reused draft: a concurrent save cannot cause a conflict, the push wins', async () => {
+    builds[0] = { id: 7, number: 12, status: 'draft', raw_content: OLD_REMOTE };
+    writeConfig({ projectId: 3, buildId: 7 });
+    savePageSync(dir, { projectId: 3, buildId: 7, sourceHash: pageHash(OLD_REMOTE), localHash: pageHash(OLD_REMOTE) });
+    behavior.beforeRpc = () => { builds[0].raw_content = NEW_REMOTE; project.page_revision += 3; };
+
+    assert.equal(await run(() => buildsCmd.push({ force: true })), 0, out.join('\n'));
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(rpcCalls[0].args.p_build_id, 7);
+    assert.equal(rpcCalls[0].args.p_expected_revision, null);
+    assert.equal(builds[0].raw_content.trim(), LOCAL);
+    assert.ok(!out.some((l) => l.startsWith('Not pushed')));
+    assert.ok(out.includes('Updated build v12.'));
+    assert.equal(readSync().sourceHash, pageHash(LOCAL));
+  });
+
   test('publish --force pushes over a remote change and publishes', async () => {
     writeConfig({ projectId: 3, buildId: 6 });
     baselineFromOldRemote();
@@ -576,6 +746,7 @@ describe('page guard on push / publish / pull', () => {
     assert.equal(out[0], 'Not pushed: the page changed remotely since this folder last synced (now build v12, status draft).');
     assert.equal(builds[0].raw_content, NEW_REMOTE);
     assert.equal(ops.filter((o) => o.op === 'update').length, 0);
+    assert.equal(rpcCalls.length, 0);
     assert.equal(uploads, 0);
   });
 
@@ -615,6 +786,9 @@ describe('page guard on push / publish / pull', () => {
 
     assert.equal(await run(() => buildsCmd.push()), 0, out.join('\n'));
     assert.equal(inserts().length, 0);
+    assert.equal(rpcCalls[0].args.p_build_id, 7);
+    assert.equal(rpcCalls[0].args.p_expected_revision, 5);
+    assert.ok(out.includes('Updated build v12.'));
     assert.equal(builds[0].raw_content.trim(), LOCAL);
     assert.equal(readSync().sourceHash, pageHash(LOCAL));
   });

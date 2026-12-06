@@ -6,10 +6,11 @@
  * the db handle passed to fetchActiveBuild.
  *
  * A build id alone can't tell whether the remote page changed: the web editor
- * edits a draft build's raw_content in place, and builds have no revision
- * column. So the CLI keeps its own baseline in .micropage/page-sync.json: a
- * hash of the remote page as last synced and a hash of the local files as
- * last synced. Push compares the active build against it before saving.
+ * edits a draft build's raw_content in place. The server's page_revision only
+ * catches changes between a push's read and its save. So the CLI keeps its own
+ * baseline in .micropage/page-sync.json: a hash of the remote page as last
+ * synced and a hash of the local files as last synced. Push compares the
+ * active build against it before saving.
  */
 
 const crypto = require('crypto');
@@ -300,15 +301,18 @@ function refusalLines({ state, remote, localText, map, command }) {
 
 /**
  * The project's active build. Two queries rather than an embed: projects and
- * builds are linked by two foreign keys. Returns `{ activeBuildId, build }`;
- * build is null when there is no active build or it can't be read.
+ * builds are linked by two foreign keys. Returns `{ activeBuildId, pageRevision,
+ * build }`; build is null when there is no active build or it can't be read.
+ * page_revision is read before the content it guards, so a stale pair can
+ * only cause a false conflict on save, never a lost write.
  */
 async function fetchActiveBuild(db, projectId) {
-  const project = await db.from('projects').select('active_build_id').eq('id', projectId).single();
+  const project = await db.from('projects').select('active_build_id,page_revision').eq('id', projectId).single();
   const activeBuildId = project?.active_build_id ?? null;
-  if (activeBuildId == null) return { activeBuildId: null, build: null };
+  const pageRevision = project?.page_revision ?? null;
+  if (activeBuildId == null) return { activeBuildId: null, pageRevision, build: null };
   const build = await db.from('builds').select('id,number,status,raw_content').eq('id', activeBuildId).single();
-  return { activeBuildId, build: build || null };
+  return { activeBuildId, pageRevision, build: build || null };
 }
 
 // ---------------------------------------------------------------------------

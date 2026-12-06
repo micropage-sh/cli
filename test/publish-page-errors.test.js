@@ -17,6 +17,7 @@ process.env.HOME = tmpHome;
 process.env.USERPROFILE = tmpHome;
 
 const supabase = require('../src/supabase');
+const { makeRpc } = require('./save-page-fake');
 const {
   errorFailures,
   publishBlockedMessage,
@@ -212,7 +213,7 @@ describe('builds publish and redeploy with page errors', () => {
     invocations = [];
     parseResponse = { pages: [] };
     publishError = null;
-    project = { custom_domain: null, active_build_id: 5 };
+    project = { custom_domain: null, active_build_id: 5, page_revision: 0 };
     failRestore = false;
     out = [];
     let nextId = 500;
@@ -221,12 +222,14 @@ describe('builds publish and redeploy with page errors', () => {
       saved[k] = supabase[k];
     }
     saved.from = supabase.db.from;
+    saved.rpc = supabase.db.rpc;
     saved.invoke = supabase.fn.invoke;
     saved.exit = process.exit;
     saved.log = console.log;
     saved.error = console.error;
     saved.fetch = global.fetch;
 
+    supabase.db.rpc = makeRpc({ builds, project, calls: [] });
     supabase.db.from = (table) => {
       const filters = {};
       const q = {
@@ -285,6 +288,7 @@ describe('builds publish and redeploy with page errors', () => {
       supabase[k] = saved[k];
     }
     supabase.db.from = saved.from;
+    supabase.db.rpc = saved.rpc;
     supabase.fn.invoke = saved.invoke;
     process.exit = saved.exit;
     console.log = saved.log;
