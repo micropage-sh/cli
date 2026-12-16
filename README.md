@@ -32,7 +32,7 @@ micropage whoami       # show the currently logged-in user and subscription
 micropage logout       # clear the stored session
 ```
 
-The CLI requires a paid plan (Pro or Pro+). Some features need a specific tier, such as deploy tokens (Pro+). The server enforces these limits. When a command needs a higher plan, the CLI prints the server's reason and an upgrade link.
+The CLI works on every plan, including Free. Some features need a paid plan: custom domains, zip downloads (`builds download`), CSV export, newsletter sending and more projects need Pro; deploy tokens need Pro+. When a command needs a higher plan, the CLI prints the reason with an upgrade link.
 
 ## Project workflow
 
@@ -203,7 +203,7 @@ When you create a new project, the CLI also scaffolds:
 |---|---|
 | `micropage submissions list [--json] [--spam]` | List form submissions for the project. Spam is excluded; `--spam` lists only submissions flagged as spam, with the reason |
 | `micropage submissions show <id> [--json]` | Show a single submission in detail, including a `Spam:` line with the reason when it was flagged |
-| `micropage submissions export [--format csv|json] [-o file] [--spam]` | Export form submissions for the current project. Spam is excluded; `--spam` exports only flagged submissions (default file `submissions-spam.<format>`, CSV gets a trailing `spam_reason` column) |
+| `micropage submissions export [--format csv|json] [-o file] [--spam]` | Export form submissions for the current project (Pro). Spam is excluded; `--spam` exports only flagged submissions (default file `submissions-spam.<format>`, CSV gets a trailing `spam_reason` column) |
 
 **Examples:**
 

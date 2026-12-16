@@ -1,8 +1,7 @@
 'use strict';
 
-const { getSession, clearSession } = require('../auth');
+const { getSession } = require('../auth');
 const { db, getUserInfo, getValidAccessToken, handleAuthError } = require('../supabase');
-const { UPGRADE_MESSAGE, isPaidTier } = require('../plan');
 
 async function run() {
   const session = getSession();
@@ -26,7 +25,6 @@ async function run() {
     process.exit(1);
   }
 
-  // Gate access on plan first — free-tier accounts get no session and no detail dump.
   let planTier = 'free';
   try {
     const customer = await db
@@ -39,13 +37,7 @@ async function run() {
     }
   } catch (err) {
     handleAuthError(err);
-    // If we cannot determine plan, default to free → deny CLI access below.
-  }
-
-  if (!isPaidTier(planTier)) {
-    clearSession();
-    console.error(UPGRADE_MESSAGE);
-    process.exit(1);
+    // No customers row (or a failed lookup) reads as free, matching the editor.
   }
 
   console.log('User ID:   ', user.id);

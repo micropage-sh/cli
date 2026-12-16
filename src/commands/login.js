@@ -2,10 +2,9 @@
 
 const http = require('http');
 const { randomBytes } = require('crypto');
-const { setSession, getSession, clearSession } = require('../auth');
+const { setSession, getSession } = require('../auth');
 const { getUserInfo, getValidAccessToken } = require('../supabase');
 const { APP_URL, SUPABASE_URL, SUPABASE_ANON_KEY } = require('../config');
-const { UPGRADE_MESSAGE, isPaidTier, getPlanTierWithToken } = require('../plan');
 
 // Find an available ephemeral port by briefly binding to port 0.
 function getFreePort() {
@@ -165,13 +164,7 @@ async function run(options = {}) {
     const existing = getSession();
     if (existing) {
       try {
-        const accessToken = await getValidAccessToken();
-        const planTier = await getPlanTierWithToken(existing.user?.id, accessToken);
-        if (!isPaidTier(planTier)) {
-          clearSession();
-          console.error(UPGRADE_MESSAGE);
-          process.exit(1);
-        }
+        await getValidAccessToken();
         const displayName = existing.user?.email
           || existing.user?.user_metadata?.full_name
           || existing.user?.user_metadata?.user_name
@@ -256,13 +249,6 @@ async function run(options = {}) {
     const user = await getUserInfo(access_token);
     if (!user?.id) {
       console.error('Login failed: could not load user profile.');
-      process.exit(1);
-    }
-
-    const planTier = await getPlanTierWithToken(user.id, access_token);
-    if (!isPaidTier(planTier)) {
-      // Free-tier (or unconfirmed) users get no session at all.
-      console.error(UPGRADE_MESSAGE);
       process.exit(1);
     }
 

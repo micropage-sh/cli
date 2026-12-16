@@ -3,8 +3,9 @@
 const fs = require('fs');
 const path = require('path');
 
-const { db, handleAuthError } = require('../supabase');
-const { getProjectConfig } = require('../auth');
+const { db, getUserInfo, getValidAccessToken, handleAuthError } = require('../supabase');
+const { getProjectConfig, getSession } = require('../auth');
+const { PRICING_URL, getPlanTierWithToken } = require('../plan');
 const { formatTable, formatDate } = require('../utils');
 
 function formatCliFieldValue(value) {
@@ -123,11 +124,38 @@ async function show(id, options = {}) {
   console.log(JSON.stringify(submission.payload || {}, null, 2));
 }
 
+const EXPORT_PLAN_MESSAGE = `Exporting submissions needs the Pro plan. Upgrade at ${PRICING_URL}`;
+
+// Mirrors the editor's gate on the submissions download; the rows themselves
+// stay readable through `submissions list` and `show` on every plan.
+async function loadPlanTierForExport() {
+  try {
+    const accessToken = await getValidAccessToken();
+    let userId = getSession()?.user?.id;
+    if (!userId) userId = (await getUserInfo(accessToken))?.id;
+    if (!userId) return null;
+    return await getPlanTierWithToken(userId, accessToken);
+  } catch (err) {
+    handleAuthError(err);
+    return null;
+  }
+}
+
 async function exportSubmissions(options = {}) {
   const cwd = process.cwd();
   const config = getProjectConfig(cwd);
   if (!config?.projectId) {
     console.error('Not in a project folder. Run from a folder with .micropage/project.json');
+    process.exit(1);
+  }
+
+  const planTier = await loadPlanTierForExport();
+  if (planTier === null) {
+    console.error('Could not check your plan. Try again, or run: micropage whoami');
+    process.exit(1);
+  }
+  if (planTier !== 'pro' && planTier !== 'pro_plus') {
+    console.error(EXPORT_PLAN_MESSAGE);
     process.exit(1);
   }
 
@@ -216,4 +244,4 @@ async function exportSubmissions(options = {}) {
   console.log(`Exported ${submissions.length} ${noun} → ${outFile}`);
 }
 
-module.exports = { list, show, exportSubmissions, applySpamFilter };
+module.exports = { list, show, exportSubmissions, applySpamFilter, EXPORT_PLAN_MESSAGE };

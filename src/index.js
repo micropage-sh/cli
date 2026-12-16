@@ -266,7 +266,7 @@ subCmd
 
 subCmd
   .command('export')
-  .description('Export form submissions for the current project to a file (spam excluded)')
+  .description('Export form submissions for the current project to a file (Pro; spam excluded)')
   .option('--spam', 'Export only submissions flagged as spam')
   .option(
     '-f, --format <format>',

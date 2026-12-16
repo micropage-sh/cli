@@ -19,6 +19,7 @@ const { writePageFile, readPageFilesWithMap } = require('../parser');
 const { pageHash, fetchActiveBuild, trySavePageSync } = require('../page-sync');
 const { formatTable, formatDate } = require('../utils');
 const { syncAssets } = require('./files');
+const { PRICING_URL } = require('../plan');
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -286,6 +287,19 @@ async function show(uuidOrDomain, options = {}) {
 // project create
 // ---------------------------------------------------------------------------
 
+const PROJECT_LIMIT_MESSAGE = [
+  "Micropage refused to create the project, most likely because you're at your plan's project limit (Free: 1, Pro: 5, Pro+: 20).",
+  `Upgrade at: ${PRICING_URL}`,
+].join('\n');
+
+// The projects INSERT policy enforces the per-plan count, so PostgREST answers
+// a refusal with an RLS violation (403, code 42501) rather than a tagged
+// plan_required body. A 403 can't name the cause, so the message hedges, as the
+// MCP server's PROJECT_LIMIT error does.
+function isProjectLimitRefusal(err) {
+  return err?.status === 403 || err?.data?.code === '42501';
+}
+
 async function create(name, options = {}) {
   const payload = { name };
   if (options.domain) {
@@ -298,6 +312,10 @@ async function create(name, options = {}) {
     project = Array.isArray(result) ? result[0] : result;
   } catch (err) {
     handleAuthError(err);
+    if (isProjectLimitRefusal(err)) {
+      console.error(PROJECT_LIMIT_MESSAGE);
+      process.exit(1);
+    }
     console.error('Failed to create project:', err.message);
     if (err.data) console.error(JSON.stringify(err.data));
     process.exit(1);

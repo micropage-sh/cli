@@ -4,13 +4,6 @@ const { SUPABASE_URL, SUPABASE_ANON_KEY } = require('./config');
 
 const PRICING_URL = 'https://micropage.sh/pricing';
 
-const UPGRADE_MESSAGE = [
-  'The micropage CLI is available on paid plans only.',
-  'Your account is currently on the free plan.',
-  '',
-  `Upgrade at: ${PRICING_URL}`,
-].join('\n');
-
 const TIER_LABELS = { pro: 'Pro', pro_plus: 'Pro+' };
 
 // Message for a server refusal tagged PLAN_REQUIRED (see attachPlanRequired in
@@ -28,18 +21,14 @@ function formatPlanRequiredMessage(err) {
   return lines.join('\n');
 }
 
-// The login gate below (and in whoami) is a product gate, not a security
-// boundary: anyone can call the Supabase API directly with an editor session.
-// The server enforces the per-feature gates (project limits via RLS, storage
-// quota, custom domains, archives, posts, deploy-token creation and exchange)
-// and answers with `code: "plan_required"` when a tier is missing.
-function isPaidTier(tier) {
-  return tier === 'pro' || tier === 'pro_plus';
-}
+// The CLI works on every plan. The server enforces the per-feature gates
+// (project limits via RLS, storage quota, custom domains, archives, posts,
+// deploy-token creation and exchange) and answers with `code: "plan_required"`
+// when a tier is missing. The only client-side gate is `submissions export`.
 
-// Look up plan_tier using a bearer token directly so this can be called inside
-// `login` before a session is persisted. Defaults to 'free' on any failure —
-// CLI access is denied when we cannot confirm a paid tier.
+// Returns 'free', 'pro' or 'pro_plus' (a missing customers row is 'free'), or
+// null when the lookup itself fails, so callers don't mistake an outage for
+// the free plan.
 async function getPlanTierWithToken(userId, accessToken) {
   try {
     const url = `${SUPABASE_URL}/rest/v1/customers?select=plan_tier&user_id=eq.${encodeURIComponent(userId)}&limit=1`;
@@ -49,7 +38,7 @@ async function getPlanTierWithToken(userId, accessToken) {
         Authorization: `Bearer ${accessToken}`,
       },
     });
-    if (!res.ok) return 'free';
+    if (!res.ok) return null;
     const data = await res.json();
     const row = Array.isArray(data) ? data[0] : null;
     if (row?.plan_tier === 'pro' || row?.plan_tier === 'pro_plus') {
@@ -57,8 +46,8 @@ async function getPlanTierWithToken(userId, accessToken) {
     }
     return 'free';
   } catch {
-    return 'free';
+    return null;
   }
 }
 
-module.exports = { UPGRADE_MESSAGE, isPaidTier, getPlanTierWithToken, formatPlanRequiredMessage };
+module.exports = { PRICING_URL, getPlanTierWithToken, formatPlanRequiredMessage };
